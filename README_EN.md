@@ -106,3 +106,9 @@ dotnet build -c Release
 ```powershell
 .\installer\win\build_win_installer.ps1
 ```
+
+## License
+
+Released under the [GNU General Public License v3.0 (GPL-3.0)](./LICENSE).
+
+See [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md) for copyright and license notices covering third-party components (`libwdi`, `Wintun`) used in Windows builds and releases.

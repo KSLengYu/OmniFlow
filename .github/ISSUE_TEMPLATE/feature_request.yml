@@ -1,0 +1,40 @@
+name: ✨ 功能建议 / Feature Request
+description: 提出新功能想法或交互体验改进建议 / Suggest a new feature or UX improvement
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: platform
+    attributes:
+      label: 目标平台 / Target Platform
+      options:
+        - 全平台通用 / Cross-platform
+        - macOS
+        - Windows
+        - USB-C / 传输协议
+    validations:
+      required: true
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: 功能描述 / Feature Description
+      description: 清晰描述你希望新增或改进的功能。
+      placeholder: 希望支持...
+    validations:
+      required: true
+
+  - type: textarea
+    id: use_case
+    attributes:
+      label: 使用场景 / Use Case & Motivation
+      description: 这个功能能解决你在跨设备使用中的什么问题？
+      placeholder: 当我在 ... 场景下需要 ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: context
+    attributes:
+      label: 补充参考 / Additional Context (可选)
+      placeholder: 交互示意、参考软件或实现建议...

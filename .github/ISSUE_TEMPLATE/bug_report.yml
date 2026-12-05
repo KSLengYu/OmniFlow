@@ -1,0 +1,86 @@
+name: 🐛 问题反馈 / Bug Report
+description: 报告软件闪退、跨屏键鼠异常、设备配对失败或文件传输问题 / Report a crash, KVM issue, pairing failure, or transfer bug
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！提交前请先搜索是否已有相同 Issue，如仅是使用疑问可前往 [Discussions 讨论区](https://github.com/KSLengYu/OmniFlow/discussions)。
+        Thanks for reporting! Please check existing issues first, or visit [Discussions](https://github.com/KSLengYu/OmniFlow/discussions) for general Q&A.
+
+  - type: dropdown
+    id: topology
+    attributes:
+      label: 协同组合 / Device Topology
+      options:
+        - Mac ↔ Windows
+        - Mac ↔ Mac
+        - 单端问题（安装 / 启动 / 权限）/ Single Device
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: platforms
+    attributes:
+      label: 涉及设备平台 / Affected Platforms
+      options:
+        - label: macOS (Apple Silicon / arm64)
+        - label: macOS (Intel / x86_64)
+        - label: Windows 10 / 11 (x64)
+
+  - type: input
+    id: version
+    attributes:
+      label: 软件与系统版本 / App & OS Versions
+      description: 请写明 OmniFlow 版本与两端系统版本
+      placeholder: "例如 / e.g.: OmniFlow v1.0.0 | macOS 15.2 + Windows 11 24H2"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: connection
+    attributes:
+      label: 连接方式 / Connection Mode
+      options:
+        - 局域网 / Wi-Fi (mTLS)
+        - USB-C 直连隧道 (NCM / WinUSB)
+        - 尚未连接即触发 / Offline
+
+  - type: dropdown
+    id: module
+    attributes:
+      label: 问题所属模块 / Module
+      options:
+        - 键鼠控制 / 快捷键映射 (KVM)
+        - 屏幕拓扑 / 跨屏切换
+        - 设备发现 / SAS 配对 / TLS
+        - 文件拖拽 / 悬浮传送带
+        - 剪贴板同步
+        - USB-C 驱动 / 隧道断连
+        - 安装器 / 权限 / 启动闪退
+        - 其他 / Other
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: 问题描述与复现步骤 / Description & Steps to Reproduce
+      placeholder: |
+        1. 在 Mac / Windows 上执行了...
+        2. 触发了...
+        3. 出现卡死 / 闪退 / 无响应...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: 预期行为与实际现象 / Expected vs Actual Behavior
+      placeholder: 原本预期会怎样，实际发生了什么。
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 日志或截图 / Logs & Screenshots (可选)
+      description: 可将 OmniFlow 窗口日志、崩溃堆栈或截图直接拖入此处。
+      placeholder: 粘贴相关日志输出或拖入截图...

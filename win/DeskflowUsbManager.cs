@@ -84,9 +84,7 @@ public sealed partial class DeskflowService
         UsbActionHint = AppLoc.T("步骤 1/3 · 正在启动底层 USB 直连服务 (--pair 0 --no-wait)...", "Step 1/3 · Launching USB tunnel backend...");
         AppendUsbLog("正在启动 USB-C 直连隧道...");
 
-        string exePath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "omniflow-usb.exe");
-        if (!File.Exists(exePath)) exePath = @"C:\OmniFlow\omniflow-usb.exe";
-        if (!File.Exists(exePath)) exePath = @"C:\MacBridge\MacBridge.exe";
+        string exePath = Path.Combine(AppContext.BaseDirectory, "omniflow-usb.exe");
 
         if (!File.Exists(exePath))
         {
@@ -108,7 +106,7 @@ public sealed partial class DeskflowService
             {
                 FileName = exePath,
                 Arguments = "--pair 0 --no-wait",
-                WorkingDirectory = Path.GetDirectoryName(exePath) ?? @"C:\OmniFlow",
+                WorkingDirectory = Path.GetDirectoryName(exePath) ?? AppContext.BaseDirectory,
                 UseShellExecute = false,
                 CreateNoWindow = true,
                 RedirectStandardOutput = true,
@@ -381,11 +379,7 @@ public sealed partial class DeskflowService
             {
                 StopUsbProcessGracefully(p);
             }
-            string restoreExe = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "omniflow-restore.exe");
-            if (!File.Exists(restoreExe))
-                restoreExe = @"C:\OmniFlow\omniflow-restore.exe";
-            if (!File.Exists(restoreExe))
-                restoreExe = @"C:\MacBridge\MacBridge-Restore.exe";
+            string restoreExe = Path.Combine(AppContext.BaseDirectory, "omniflow-restore.exe");
 
             if (File.Exists(restoreExe))
             {

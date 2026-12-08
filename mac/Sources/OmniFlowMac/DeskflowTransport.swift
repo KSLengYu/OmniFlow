@@ -460,14 +460,7 @@ final class DeskflowTransport: @unchecked Sendable {
             return
         }
         if !isTls {
-            let validUsbPeer = MacBridgeSubnet.isUsbBridgeIp(remoteIp)
-            let validUsbLocal: Bool
-            if localIp == "auto" || localIp.isEmpty {
-                validUsbLocal = enumerateLocalIPv4().contains(where: { MacBridgeSubnet.isUsbBridgeIp($0.ip) })
-            } else {
-                validUsbLocal = MacBridgeSubnet.isUsbBridgeIp(localIp)
-            }
-            if !validUsbPeer || !validUsbLocal {
+            if !isAuthorizedUsbPeer(remoteIp: remoteIp, localIp: localIp) {
                 onLog?("[SECURITY] 拒绝非 USB 直连网段访问免加密端口 \(DeskflowPorts.rawUsbTcp): remote=\(remoteIp) local=\(localIp)")
                 conn.cancel()
                 return
@@ -1175,6 +1168,21 @@ final class DeskflowTransport: @unchecked Sendable {
             result.append(LocalNicInfo(iface: name, ip: ip, mask: maskStr, broadcast: bcastStr))
         }
         return result
+    }
+
+    func isAuthorizedUsbPeer(remoteIp: String, localIp: String) -> Bool {
+        guard MacBridgeSubnet.isUsbBridgeIp(remoteIp) else { return false }
+        let remoteParts = remoteIp.split(separator: ".")
+        guard remoteParts.count == 4 else { return false }
+        let prefix3 = "\(remoteParts[0]).\(remoteParts[1]).\(remoteParts[2])."
+        if localIp != "auto" && !localIp.isEmpty && !localIp.hasPrefix(prefix3) {
+            return false
+        }
+        return enumerateLocalIPv4().contains { nic in
+            nic.ip.hasPrefix(prefix3) &&
+            MacBridgeSubnet.isUsbBridgeIp(nic.ip) &&
+            (nic.mask == nil || nic.mask == "255.255.255.0")
+        }
     }
 
     func matchingLocalIps(for peerIp: String) -> [String] {

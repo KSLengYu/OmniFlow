@@ -8,6 +8,7 @@
 #include <winhttp.h>
 #include <gdiplus.h>
 #include <objbase.h>
+#include <tlhelp32.h>
 
 #include <string>
 #include <vector>
@@ -257,6 +258,130 @@ static void EnsureDirectoryRecursive(const std::wstring& dir) {
     SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
 }
 
+static void RunSystem32Tool(const wchar_t* exeName, const std::wstring& args, DWORD timeoutMs) {
+    wchar_t sysDir[MAX_PATH]{};
+    UINT n = GetSystemDirectoryW(sysDir, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) return;
+    std::wstring exePath = std::wstring(sysDir) + L"\\" + exeName;
+    std::wstring cmdLine = L"\"" + exePath + L"\" " + args;
+    std::vector<wchar_t> cmdBuf(cmdLine.begin(), cmdLine.end());
+    cmdBuf.push_back(L'\0');
+
+    STARTUPINFOW si{};
+    PROCESS_INFORMATION pi{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    if (CreateProcessW(exePath.c_str(), cmdBuf.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, sysDir, &si, &pi)) {
+        WaitForSingleObject(pi.hProcess, timeoutMs);
+        CloseHandle(pi.hProcess);
+        CloseHandle(pi.hThread);
+    }
+}
+
+static bool IsSafeInstallDirectory(const std::wstring& rawPath, std::wstring& normalizedDir) {
+    normalizedDir.clear();
+    if (rawPath.empty()) return false;
+
+    wchar_t fullBuf[MAX_PATH]{};
+    DWORD n = GetFullPathNameW(rawPath.c_str(), MAX_PATH, fullBuf, nullptr);
+    if (n == 0 || n >= MAX_PATH) return false;
+
+    std::wstring full = fullBuf;
+    while (full.size() > 3 && (full.back() == L'\\' || full.back() == L'/')) {
+        full.pop_back();
+    }
+    if (full.size() < 4) return false;
+    if (full.size() == 3 && full[1] == L':' && full[2] == L'\\') return false;
+
+    const int forbiddenCsidls[] = {
+        CSIDL_WINDOWS, CSIDL_SYSTEM, CSIDL_SYSTEMX86,
+        CSIDL_PROGRAM_FILES, CSIDL_PROGRAM_FILESX86, CSIDL_COMMON_APPDATA,
+        CSIDL_PROFILE, CSIDL_DESKTOPDIRECTORY, CSIDL_COMMON_DESKTOPDIRECTORY,
+        CSIDL_PERSONAL
+    };
+    for (int csidl : forbiddenCsidls) {
+        wchar_t folder[MAX_PATH]{};
+        if (SHGetFolderPathW(nullptr, csidl, nullptr, 0, folder) == S_OK) {
+            std::wstring p = folder;
+            while (!p.empty() && (p.back() == L'\\' || p.back() == L'/')) p.pop_back();
+            if (!p.empty() && _wcsicmp(full.c_str(), p.c_str()) == 0) return false;
+        }
+    }
+
+    DWORD attrs = GetFileAttributesW(full.c_str());
+    if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        return false;
+    }
+
+    normalizedDir = full;
+    return true;
+}
+
+static void DeleteDirectoryRecursiveSafe(const std::wstring& dir) {
+    DWORD attrs = GetFileAttributesW(dir.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) return;
+    WIN32_FIND_DATAW fd{};
+    HANDLE hFind = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+    if (hFind != INVALID_HANDLE_VALUE) {
+        do {
+            if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+            std::wstring sub = dir + L"\\" + fd.cFileName;
+            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) continue;
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                DeleteDirectoryRecursiveSafe(sub);
+            } else {
+                SetFileAttributesW(sub.c_str(), FILE_ATTRIBUTE_NORMAL);
+                DeleteFileW(sub.c_str());
+            }
+        } while (FindNextFileW(hFind, &fd));
+        FindClose(hFind);
+    }
+    RemoveDirectoryW(dir.c_str());
+}
+
+static void StopUsbProcessesGracefully() {
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap != INVALID_HANDLE_VALUE) {
+        PROCESSENTRY32W pe{};
+        pe.dwSize = sizeof(pe);
+        if (Process32FirstW(snap, &pe)) {
+            do {
+                if (_wcsicmp(pe.szExeFile, L"omniflow-usb.exe") == 0) {
+                    wchar_t evName[64]{};
+                    swprintf_s(evName, L"Local\\MacBridgeStop_%lu", pe.th32ProcessID);
+                    HANDLE hEv = OpenEventW(EVENT_MODIFY_STATE, FALSE, evName);
+                    if (hEv) {
+                        SetEvent(hEv);
+                        CloseHandle(hEv);
+                        HANDLE hProc = OpenProcess(SYNCHRONIZE, FALSE, pe.th32ProcessID);
+                        if (hProc) {
+                            WaitForSingleObject(hProc, 2200);
+                            CloseHandle(hProc);
+                        }
+                    }
+                }
+            } while (Process32NextW(snap, &pe));
+        }
+        CloseHandle(snap);
+    }
+    RunSystem32Tool(L"taskkill.exe", L"/IM OmniFlow.exe /F", 2500);
+    RunSystem32Tool(L"taskkill.exe", L"/IM omniflow-usb.exe /F", 2000);
+}
+
+static void RemoveFirewallRules() {
+    const wchar_t* rules[] = {
+        L"OmniFlow USB-Control-In",
+        L"OmniFlow USB-Discovery-In",
+        L"MacBridge SMB-In",
+        L"MacBridge Ping-In",
+        L"MacBridge SpeedTest 19876"
+    };
+    for (const auto* r : rules) {
+        RunSystem32Tool(L"netsh.exe", std::wstring(L"advfirewall firewall delete rule name=\"") + r + L"\"", 4000);
+    }
+}
+
 struct CabCtx {
     std::wstring destDir;
     int count = 0;
@@ -322,26 +447,8 @@ static DWORD WINAPI InstallWorkerThread(LPVOID param) {
     };
 
     PostMessageW(g.hwnd, WM_INSTALL_PROGRESS, 12, 0);
-    {
-        STARTUPINFOW si{};
-        PROCESS_INFORMATION pi{};
-        si.cb = sizeof(si);
-        si.dwFlags = STARTF_USESHOWWINDOW;
-        si.wShowWindow = SW_HIDE;
-        wchar_t cmd[] = L"taskkill.exe /IM OmniFlow.exe /F";
-        if (CreateProcessW(nullptr, cmd, nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
-            WaitForSingleObject(pi.hProcess, 2500);
-            CloseHandle(pi.hProcess);
-            CloseHandle(pi.hThread);
-        }
-        wchar_t cmd2[] = L"taskkill.exe /IM omniflow-usb.exe /F";
-        if (CreateProcessW(nullptr, cmd2, nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
-            WaitForSingleObject(pi.hProcess, 2000);
-            CloseHandle(pi.hProcess);
-            CloseHandle(pi.hThread);
-        }
-        Sleep(250);
-    }
+    StopUsbProcessesGracefully();
+    Sleep(250);
 
     EnsureDirectoryRecursive(destDir);
     if (GetFileAttributesW(destDir.c_str()) == INVALID_FILE_ATTRIBUTES) {
@@ -980,8 +1087,16 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             if (!g.installing) {
                 wchar_t buf[MAX_PATH]{};
                 GetWindowTextW(g.pathEdit, buf, MAX_PATH);
-                if (wcslen(buf) < 3) return 0;
-                g.installDir = buf;
+                std::wstring safeDir;
+                if (!IsSafeInstallDirectory(buf, safeDir)) {
+                    MessageBoxW(hwnd,
+                        T(L"\u8BF7\u9009\u62E9\u4E13\u7528\u5B50\u76EE\u5F55\u4F5C\u4E3A\u5B89\u88C5\u8DEF\u5F84\uFF08\u4E0D\u80FD\u4E3A\u78C1\u76D8\u6839\u76EE\u5F55\u3001\u7CFB\u7EDF\u76EE\u5F55\u3001\u684C\u9762\u6216\u7B26\u53F7\u94FE\u63A5\uFF09\u3002",
+                          L"Please select a dedicated subfolder as the install path (drive roots, system folders, Desktop, and reparse points are not allowed).").c_str(),
+                        L"OmniFlow", MB_OK | MB_ICONWARNING);
+                    return 0;
+                }
+                SetWindowTextW(g.pathEdit, safeDir.c_str());
+                g.installDir = safeDir;
                 g.installing = true;
                 g.progressPct = 5;
                 EnableWindow(g.pathEdit, FALSE);
@@ -1045,18 +1160,15 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
-static int PerformUninstall(const std::wstring& targetDir) {
-    STARTUPINFOW si{};
-    PROCESS_INFORMATION pi{};
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESHOWWINDOW;
-    si.wShowWindow = SW_HIDE;
-    wchar_t tk[] = L"taskkill.exe /IM OmniFlow.exe /F";
-    if (CreateProcessW(nullptr, tk, nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
-        WaitForSingleObject(pi.hProcess, 2000);
-        CloseHandle(pi.hProcess);
-        CloseHandle(pi.hThread);
+static int PerformUninstall(const std::wstring& rawTargetDir) {
+    std::wstring targetDir;
+    if (!IsSafeInstallDirectory(rawTargetDir, targetDir)) {
+        MessageBoxW(nullptr, L"Refusing to uninstall from an unsafe directory.", L"OmniFlow Uninstall", MB_OK | MB_ICONERROR);
+        return 1;
     }
+
+    StopUsbProcessesGracefully();
+    RemoveFirewallRules();
 
     wchar_t desk[MAX_PATH]{}, sm[MAX_PATH]{};
     if (SHGetFolderPathW(nullptr, CSIDL_DESKTOPDIRECTORY, nullptr, 0, desk) == S_OK)
@@ -1073,19 +1185,36 @@ static int PerformUninstall(const std::wstring& targetDir) {
     const wchar_t* files[] = {
         L"OmniFlow.exe", L"OmniFlow.dll", L"OmniFlow.deps.json",
         L"OmniFlow.runtimeconfig.json", L"omniflow-usb.exe",
-        L"omniflow-restore.exe", L"wintun.dll"
+        L"omniflow-restore.exe", L"wintun.dll",
+        L"LICENSE", L"THIRD_PARTY_NOTICES.md"
     };
     for (const auto* f : files)
         DeleteFileW((targetDir + L"\\" + f).c_str());
 
+    DeleteDirectoryRecursiveSafe(targetDir + L"\\drv_cache");
+    wchar_t progData[MAX_PATH]{};
+    if (SHGetFolderPathW(nullptr, CSIDL_COMMON_APPDATA, nullptr, 0, progData) == S_OK) {
+        DeleteDirectoryRecursiveSafe(std::wstring(progData) + L"\\OmniFlow\\drv_cache");
+        RemoveDirectoryW((std::wstring(progData) + L"\\OmniFlow").c_str());
+    }
+
+    wchar_t sysDir[MAX_PATH]{};
     wchar_t selfPath[MAX_PATH]{};
     GetModuleFileNameW(nullptr, selfPath, MAX_PATH);
-    std::wstring cmdLine = L"cmd.exe /c ping -n 2 127.0.0.1 >nul & del /f /q \"" + std::wstring(selfPath) + L"\" & rmdir /q \"" + targetDir + L"\"";
-    std::vector<wchar_t> cmdBuf(cmdLine.begin(), cmdLine.end());
-    cmdBuf.push_back(L'\0');
-    if (CreateProcessW(nullptr, cmdBuf.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
-        CloseHandle(pi.hProcess);
-        CloseHandle(pi.hThread);
+    if (GetSystemDirectoryW(sysDir, MAX_PATH) > 0) {
+        std::wstring cmdExe = std::wstring(sysDir) + L"\\cmd.exe";
+        std::wstring cmdLine = L"\"" + cmdExe + L"\" /c ping -n 2 127.0.0.1 >nul & del /f /q \"" + std::wstring(selfPath) + L"\" & rmdir /q \"" + targetDir + L"\"";
+        std::vector<wchar_t> cmdBuf(cmdLine.begin(), cmdLine.end());
+        cmdBuf.push_back(L'\0');
+        STARTUPINFOW si{};
+        PROCESS_INFORMATION pi{};
+        si.cb = sizeof(si);
+        si.dwFlags = STARTF_USESHOWWINDOW;
+        si.wShowWindow = SW_HIDE;
+        if (CreateProcessW(cmdExe.c_str(), cmdBuf.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, sysDir, &si, &pi)) {
+            CloseHandle(pi.hProcess);
+            CloseHandle(pi.hThread);
+        }
     }
 
     MessageBoxW(nullptr, L"OmniFlow has been uninstalled.", L"OmniFlow Uninstall", MB_OK | MB_ICONINFORMATION);

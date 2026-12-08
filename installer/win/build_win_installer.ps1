@@ -21,6 +21,12 @@ try {
 # Remove PDB debug symbols from installer payload to keep setup tiny
 Get-ChildItem $Staging -Filter "*.pdb" | Remove-Item -Force -ErrorAction SilentlyContinue
 
+# Include GPL-3.0 license and third-party notices in the installer payload
+foreach ($doc in @("LICENSE", "THIRD_PARTY_NOTICES.md")) {
+    $docPath = Join-Path $Root $doc
+    if (Test-Path $docPath) { Copy-Item $docPath $Staging -Force }
+}
+
 # Include WinUSB/Wintun runtime helpers if available adjacent in C:\OmniFlow or win\
 foreach ($extra in @("omniflow-usb.exe", "omniflow-restore.exe", "wintun.dll")) {
     $cand1 = Join-Path $WinDir $extra

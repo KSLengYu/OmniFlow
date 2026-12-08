@@ -4,6 +4,8 @@
 #include <iphlpapi.h>
 #include <windows.h>
 #include <setupapi.h>
+#include <sddl.h>
+#include <aclapi.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
@@ -84,6 +86,8 @@ typedef BOOL (WINAPI *PFN_WinUsb_QueryPipe)(WINUSB_INTERFACE_HANDLE, UCHAR, UCHA
 typedef BOOL (WINAPI *PFN_WinUsb_ControlTransfer)(WINUSB_INTERFACE_HANDLE, WINUSB_SETUP_PACKET, PUCHAR, ULONG, PULONG, LPOVERLAPPED);
 typedef BOOL (WINAPI *PFN_WinUsb_ReadPipe)(WINUSB_INTERFACE_HANDLE, UCHAR, PUCHAR, ULONG, PULONG, LPOVERLAPPED);
 typedef BOOL (WINAPI *PFN_WinUsb_WritePipe)(WINUSB_INTERFACE_HANDLE, UCHAR, PUCHAR, ULONG, PULONG, LPOVERLAPPED);
+typedef BOOL (WINAPI *PFN_WinUsb_SetPipePolicy)(WINUSB_INTERFACE_HANDLE, UCHAR, ULONG, ULONG, PVOID);
+typedef BOOL (WINAPI *PFN_WinUsb_AbortPipe)(WINUSB_INTERFACE_HANDLE, UCHAR);
 
 static PFN_WinUsb_Initialize pWinUsb_Initialize;
 static PFN_WinUsb_Free pWinUsb_Free;
@@ -94,6 +98,8 @@ static PFN_WinUsb_QueryPipe pWinUsb_QueryPipe;
 static PFN_WinUsb_ControlTransfer pWinUsb_ControlTransfer;
 static PFN_WinUsb_ReadPipe pWinUsb_ReadPipe;
 static PFN_WinUsb_WritePipe pWinUsb_WritePipe;
+static PFN_WinUsb_SetPipePolicy pWinUsb_SetPipePolicy;
+static PFN_WinUsb_AbortPipe pWinUsb_AbortPipe;
 
 // ---- Dynamic Wintun definitions ----
 typedef void* WINTUN_ADAPTER_HANDLE;
@@ -147,7 +153,7 @@ static const TUNNEL_PREFIX CANDIDATE_PREFIXES[] = {
     {172, 31, 237},
     {192, 168, 237}
 };
-static uint8_t g_peerMac[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+static volatile LONG64 g_peerMacPacked = 0xFFFFFFFFFFFFLL;
 static volatile LONG g_hasPeerMac = 0;
 static volatile LONG64 g_rxFrames = 0, g_txFrames = 0;
 
@@ -251,6 +257,61 @@ static void get_exe_dir(char *outDir, DWORD cap) {
     else strcpy(outDir, ".");
 }
 
+/** Create or harden an admin-only directory (SYSTEM + Administrators full control, blocks reparse points). */
+static int ensure_admin_only_dir(const char *dirPath) {
+    PSECURITY_DESCRIPTOR pSD = NULL;
+    /* Protected DACL: grant Full Access only to SYSTEM (SY) and Built-in Administrators (BA). */
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorA(
+            "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)", SDDL_REVISION_1, &pSD, NULL)) {
+        return 0;
+    }
+
+    SECURITY_ATTRIBUTES sa = { sizeof(sa), pSD, FALSE };
+    BOOL created = CreateDirectoryA(dirPath, &sa);
+    DWORD createErr = created ? 0 : GetLastError();
+    if (!created && createErr != ERROR_ALREADY_EXISTS) {
+        LocalFree(pSD);
+        return 0;
+    }
+
+    DWORD attrs = GetFileAttributesA(dirPath);
+    if (attrs == INVALID_FILE_ATTRIBUTES ||
+        (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0 ||
+        (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        LocalFree(pSD);
+        return 0;
+    }
+
+    /* Enforce protected admin-only DACL even if the directory pre-existed. */
+    BOOL daclPresent = FALSE, daclDefaulted = FALSE;
+    PACL pDacl = NULL;
+    if (GetSecurityDescriptorDacl(pSD, &daclPresent, &pDacl, &daclDefaulted) && daclPresent && pDacl) {
+        SetNamedSecurityInfoA((LPSTR)dirPath, SE_FILE_OBJECT,
+                              DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                              NULL, NULL, pDacl, NULL);
+    }
+    LocalFree(pSD);
+    return 1;
+}
+
+static int get_secure_drv_cache_dir(char *outDir, DWORD cap) {
+    char progData[MAX_PATH] = {0}, baseDir[512] = {0};
+    DWORD n = GetEnvironmentVariableA("ProgramData", progData, sizeof(progData));
+    if (n == 0 || n >= sizeof(progData)) {
+        strcpy(progData, "C:\\ProgramData");
+    }
+    DWORD pdAttrs = GetFileAttributesA(progData);
+    if (pdAttrs == INVALID_FILE_ATTRIBUTES || (pdAttrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        return 0;
+    }
+    snprintf(baseDir, sizeof(baseDir), "%s\\OmniFlow", progData);
+    if (!ensure_admin_only_dir(baseDir)) return 0;
+
+    snprintf(outDir, cap, "%s\\drv_cache", baseDir);
+    if (!ensure_admin_only_dir(outDir)) return 0;
+    return 1;
+}
+
 /** Fast SetupAPI check whether the MacBook USB-C CDC-NCM gadget parent is still attached. */
 static int is_apple_usb_present(void) {
     HDEVINFO hAll = SetupDiGetClassDevsA(NULL, "USB", NULL, DIGCF_ALLCLASSES | DIGCF_PRESENT);
@@ -321,9 +382,12 @@ static int ensure_apple_winusb(int waitIfMissing) {
             return 0;
         }
 
-        char exeDir[MAX_PATH] = {0}, drvDir[512] = {0};
-        get_exe_dir(exeDir, sizeof(exeDir));
-        snprintf(drvDir, sizeof(drvDir), "%s\\drv_cache", exeDir);
+        char drvDir[512] = {0};
+        if (!get_secure_drv_cache_dir(drvDir, sizeof(drvDir))) {
+            printf("[ERR] Failed to initialize protected driver staging directory in ProgramData.\n");
+            wdi_destroy_list(list);
+            return -2;
+        }
 
         struct wdi_options_prepare_driver opd;
         ZeroMemory(&opd, sizeof(opd));
@@ -401,8 +465,13 @@ static int find_winusb_apple_path(char *outPath, DWORD outCap, const char *overr
                     if (hk != INVALID_HANDLE_VALUE) {
                         char guidBuf[256] = {0};
                         DWORD sz = sizeof(guidBuf) - 1, type = 0;
-                        if (RegQueryValueExA(hk, "DeviceInterfaceGUIDs", NULL, &type, (LPBYTE)guidBuf, &sz) == ERROR_SUCCESS ||
-                            RegQueryValueExA(hk, "DeviceInterfaceGUID", NULL, &type, (LPBYTE)guidBuf, &sz) == ERROR_SUCCESS) {
+                        LONG rReg = RegQueryValueExA(hk, "DeviceInterfaceGUIDs", NULL, &type, (LPBYTE)guidBuf, &sz);
+                        if (rReg != ERROR_SUCCESS) {
+                            ZeroMemory(guidBuf, sizeof(guidBuf));
+                            sz = sizeof(guidBuf) - 1;
+                            rReg = RegQueryValueExA(hk, "DeviceInterfaceGUID", NULL, &type, (LPBYTE)guidBuf, &sz);
+                        }
+                        if (rReg == ERROR_SUCCESS) {
                             if (parse_guid(guidBuf, &targetGuid)) {
                                 printf("[USB] Found WinUSB device (%s), GUID=%s\n", hwid, guidBuf);
                                 haveGuid = 1;
@@ -447,9 +516,26 @@ static int find_winusb_apple_path(char *outPath, DWORD outCap, const char *overr
     return found;
 }
 
+static uint16_t read_u16_le(const void *p) {
+    uint16_t v = 0;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+static uint32_t read_u32_le(const void *p) {
+    uint32_t v = 0;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+static int is_pow2_u16(uint16_t v) {
+    return v != 0 && (v & (uint16_t)(v - 1)) == 0;
+}
+
 static uint16_t align_up(uint16_t val, uint16_t align) {
     if (align <= 1) return val;
-    return (uint16_t)(((val + align - 1) / align) * align);
+    uint32_t aligned = (((uint32_t)val + align - 1u) / align) * align;
+    return (aligned > 0xFFFFu) ? 0xFFFFu : (uint16_t)aligned;
 }
 
 static uint16_t align_up_rem(uint16_t val, uint16_t div, uint16_t rem) {
@@ -457,8 +543,9 @@ static uint16_t align_up_rem(uint16_t val, uint16_t div, uint16_t rem) {
     uint16_t r = rem % div;
     uint16_t cur = val % div;
     if (cur == r) return val;
-    uint16_t diff = (cur < r) ? (r - cur) : (div - cur + r);
-    return (uint16_t)(val + diff);
+    uint32_t diff = (cur < r) ? (r - cur) : (div - cur + r);
+    uint32_t next = (uint32_t)val + diff;
+    return (next > 0xFFFFu) ? 0xFFFFu : (uint16_t)next;
 }
 
 static void trigger_shutdown(void) {
@@ -478,22 +565,31 @@ static int is_usb_disconnect_err(DWORD err) {
 /** Pack up to 32 Ethernet frames into one CDC-NCM NTB16 block and send over Bulk OUT. */
 static void send_ncm_eth_batch(const uint8_t * const *frames, const uint16_t *lens, int count) {
     if (count <= 0) return;
-    uint16_t ndpAlign = g_ntb.wNdpOutAlignment ? g_ntb.wNdpOutAlignment : 4;
-    uint16_t div = g_ntb.wNdpOutDivisor ? g_ntb.wNdpOutDivisor : 4;
-    uint16_t rem = g_ntb.wNdpOutPayloadRemainder;
+    if (count > 32) count = 32;
+    if (g_ntb.wNtbOutMaxDatagrams > 0 && count > g_ntb.wNtbOutMaxDatagrams) {
+        count = g_ntb.wNtbOutMaxDatagrams;
+    }
+
+    uint16_t ndpAlign = is_pow2_u16(g_ntb.wNdpOutAlignment) && g_ntb.wNdpOutAlignment >= 4 && g_ntb.wNdpOutAlignment <= 64
+        ? g_ntb.wNdpOutAlignment : 4;
+    uint16_t div = is_pow2_u16(g_ntb.wNdpOutDivisor) && g_ntb.wNdpOutDivisor >= 4 && g_ntb.wNdpOutDivisor <= 64
+        ? g_ntb.wNdpOutDivisor : 4;
+    uint16_t rem = (uint16_t)(g_ntb.wNdpOutPayloadRemainder % div);
     uint32_t maxOut = (g_ntb.dwNtbOutMaxSize >= 2048 && g_ntb.dwNtbOutMaxSize <= 32764) ? g_ntb.dwNtbOutMaxSize : 16384;
 
     uint16_t ndpOff = align_up(sizeof(NCM_NTH16), ndpAlign);
     uint16_t ndpLen = (uint16_t)(8 + (count + 1) * 4);
-    uint16_t cursor = (uint16_t)(ndpOff + ndpLen);
-
     static uint8_t buf[32768];
+    if ((uint32_t)ndpOff + ndpLen >= maxOut || (uint32_t)ndpOff + ndpLen > sizeof(buf)) {
+        return;
+    }
+
+    uint16_t cursor = (uint16_t)(ndpOff + ndpLen);
     uint16_t dOffs[32];
-    if (count > 32) count = 32;
 
     for (int i = 0; i < count; i++) {
         uint16_t dgramOff = align_up_rem(cursor, div, rem);
-        if ((uint32_t)dgramOff + lens[i] > maxOut) {
+        if (dgramOff < cursor || (uint32_t)dgramOff + lens[i] > maxOut || (uint32_t)dgramOff + lens[i] > sizeof(buf)) {
             count = i;
             break;
         }
@@ -503,10 +599,12 @@ static void send_ncm_eth_batch(const uint8_t * const *frames, const uint16_t *le
     if (count == 0) return;
 
     uint16_t totalLen = cursor;
-    if ((totalLen % 512) == 0 && (uint32_t)totalLen + 4 <= maxOut) totalLen += 4;
+    if ((totalLen % 512) == 0 && (uint32_t)totalLen + 4 <= maxOut && (uint32_t)totalLen + 4 <= sizeof(buf)) {
+        totalLen += 4;
+    }
 
     EnterCriticalSection(&g_txLock);
-    memset(buf, 0, ndpOff + ndpLen);
+    memset(buf, 0, (size_t)ndpOff + ndpLen);
 
     NCM_NTH16 *nth = (NCM_NTH16*)buf;
     nth->dwSignature = 0x484D434E; // NCMH
@@ -515,20 +613,22 @@ static void send_ncm_eth_batch(const uint8_t * const *frames, const uint16_t *le
     nth->wBlockLength = totalLen;
     nth->wNdpIndex = ndpOff;
 
-    *(uint32_t*)(buf + ndpOff) = 0x304D434E; // NCM0
-    *(uint16_t*)(buf + ndpOff + 4) = ndpLen;
-    *(uint16_t*)(buf + ndpOff + 6) = 0;
+    uint32_t sig = 0x304D434E; // NCM0
+    memcpy(buf + ndpOff, &sig, 4);
+    memcpy(buf + ndpOff + 4, &ndpLen, 2);
+    uint16_t nextNdp = 0;
+    memcpy(buf + ndpOff + 6, &nextNdp, 2);
 
     uint16_t prevEnd = (uint16_t)(ndpOff + ndpLen);
     for (int i = 0; i < count; i++) {
         if (dOffs[i] > prevEnd) memset(buf + prevEnd, 0, dOffs[i] - prevEnd);
         memcpy(buf + dOffs[i], frames[i], lens[i]);
-        *(uint16_t*)(buf + ndpOff + 8 + i * 4) = dOffs[i];
-        *(uint16_t*)(buf + ndpOff + 8 + i * 4 + 2) = lens[i];
+        memcpy(buf + ndpOff + 8 + i * 4, &dOffs[i], 2);
+        memcpy(buf + ndpOff + 8 + i * 4 + 2, &lens[i], 2);
         prevEnd = (uint16_t)(dOffs[i] + lens[i]);
     }
-    *(uint16_t*)(buf + ndpOff + 8 + count * 4) = 0;
-    *(uint16_t*)(buf + ndpOff + 8 + count * 4 + 2) = 0;
+    uint32_t zeroEntry = 0;
+    memcpy(buf + ndpOff + 8 + count * 4, &zeroEntry, 4);
     if (totalLen > prevEnd) memset(buf + prevEnd, 0, totalLen - prevEnd);
 
     ULONG written = 0;
@@ -654,24 +754,30 @@ static int try_handle_dhcp_v4(const uint8_t *eth, uint16_t len) {
 
 static void handle_eth_frame(const uint8_t *eth, uint16_t len) {
     if (len < 14) return;
-    if ((eth[6] & 1) == 0) {
-        if (!g_hasPeerMac) {
-            memcpy(g_peerMac, eth + 6, 6);
-            InterlockedExchange(&g_hasPeerMac, 1);
+    static const uint8_t ZERO_MAC[6] = {0, 0, 0, 0, 0, 0};
+    if ((eth[6] & 1) == 0 &&
+        memcmp(eth + 6, ZERO_MAC, 6) != 0 &&
+        memcmp(eth + 6, WIN_MAC, 6) != 0) {
+        uint64_t packed = 0;
+        memcpy(&packed, eth + 6, 6);
+        InterlockedExchange64(&g_peerMacPacked, (LONG64)packed);
+        if (!InterlockedCompareExchange(&g_hasPeerMac, 1, 0)) {
             printf("[MAC] Learned peer MAC: %02x:%02x:%02x:%02x:%02x:%02x\n",
-                   g_peerMac[0], g_peerMac[1], g_peerMac[2], g_peerMac[3], g_peerMac[4], g_peerMac[5]);
-        } else {
-            memcpy(g_peerMac, eth + 6, 6);
+                   eth[6], eth[7], eth[8], eth[9], eth[10], eth[11]);
         }
     }
 
     uint16_t etype = (uint16_t)((eth[12] << 8) | eth[13]);
     if (etype == 0x0806 && len >= 42) {
-        uint16_t oper = (uint16_t)((eth[20] << 8) | eth[21]);
-        if (oper == 1) {
+        uint16_t htype = (uint16_t)((eth[14] << 8) | eth[15]);
+        uint16_t ptype = (uint16_t)((eth[16] << 8) | eth[17]);
+        uint16_t oper  = (uint16_t)((eth[20] << 8) | eth[21]);
+        if (htype == 1 && ptype == 0x0800 && eth[18] == 6 && eth[19] == 4 && oper == 1) {
             const uint8_t *spa = eth + 28;
             const uint8_t *tpa = eth + 38;
-            if (memcmp(tpa, WIN_IP, 4) == 0) {
+            if (memcmp(eth + 6, WIN_MAC, 6) != 0 &&
+                memcmp(spa, WIN_IP, 4) != 0 &&
+                memcmp(tpa, WIN_IP, 4) == 0) {
                 uint8_t reply[42];
                 memcpy(reply + 0, eth + 6, 6);
                 memcpy(reply + 6, WIN_MAC, 6);
@@ -692,11 +798,27 @@ static void handle_eth_frame(const uint8_t *eth, uint16_t len) {
         return;
     }
 
-    if ((etype == 0x0800 && len >= 34) || (etype == 0x86DD && len >= 54)) {
-        DWORD ipLen = (DWORD)(len - 14);
-        BYTE *pkt = pWintunAllocateSendPacket(g_session, ipLen);
+    DWORD availIpLen = (DWORD)(len - 14);
+    DWORD trueIpLen = 0;
+    if (etype == 0x0800 && len >= 34) {
+        uint8_t ver = eth[14] >> 4;
+        uint8_t ihl = (uint8_t)((eth[14] & 0x0F) * 4);
+        uint16_t tot = (uint16_t)(((uint16_t)eth[16] << 8) | eth[17]);
+        if (ver == 4 && ihl >= 20 && tot >= ihl && (DWORD)tot <= availIpLen) {
+            trueIpLen = tot;
+        }
+    } else if (etype == 0x86DD && len >= 54) {
+        uint8_t ver = eth[14] >> 4;
+        uint16_t plen = (uint16_t)(((uint16_t)eth[18] << 8) | eth[19]);
+        if (ver == 6 && 40u + (DWORD)plen <= availIpLen) {
+            trueIpLen = 40u + (DWORD)plen;
+        }
+    }
+
+    if (trueIpLen > 0) {
+        BYTE *pkt = pWintunAllocateSendPacket(g_session, trueIpLen);
         if (pkt) {
-            memcpy(pkt, eth + 14, ipLen);
+            memcpy(pkt, eth + 14, trueIpLen);
             pWintunSendPacket(g_session, pkt);
             InterlockedIncrement64(&g_rxFrames);
         }
@@ -729,22 +851,41 @@ static DWORD WINAPI usb_rx_thread(LPVOID param) {
         }
         consecutiveErrs = 0;
         if (nread < sizeof(NCM_NTH16)) continue;
-        NCM_NTH16 *nth = (NCM_NTH16*)buf;
-        if (nth->dwSignature != 0x484D434E) continue;
-        uint16_t ndpOff = nth->wNdpIndex;
-        while (ndpOff >= sizeof(NCM_NTH16) && (uint32_t)ndpOff + 8 <= nread) {
-            uint32_t ndpSig = *(uint32_t*)(buf + ndpOff);
-            if (ndpSig != 0x304D434E && ndpSig != 0x314D434E) break;
-            uint16_t ndpLen = *(uint16_t*)(buf + ndpOff + 4);
-            uint16_t nextNdp = *(uint16_t*)(buf + ndpOff + 6);
-            if (ndpLen < 12 || (uint32_t)ndpOff + ndpLen > nread) break;
-            int step = (ndpSig == 0x304D434E) ? 4 : 8;
-            for (int off = ndpOff + 8; off + 4 <= ndpOff + ndpLen; off += step) {
-                uint16_t dIdx = *(uint16_t*)(buf + off);
-                uint16_t dLen = *(uint16_t*)(buf + off + 2);
+        if (read_u32_le(buf) != 0x484D434E) continue; // NCMH
+        uint16_t hdrLen = read_u16_le(buf + 4);
+        uint16_t blockLen = read_u16_le(buf + 8);
+        uint16_t ndpOff = read_u16_le(buf + 10);
+        if (hdrLen != sizeof(NCM_NTH16)) continue;
+        if (blockLen < sizeof(NCM_NTH16) || (uint32_t)blockLen > nread) continue;
+
+        uint16_t seenNdps[8] = {0};
+        for (int ndpIdx = 0; ndpIdx < 8 && ndpOff >= sizeof(NCM_NTH16) && (uint32_t)ndpOff + 8 <= blockLen; ndpIdx++) {
+            int seen = 0;
+            for (int k = 0; k < ndpIdx; k++) {
+                if (seenNdps[k] == ndpOff) { seen = 1; break; }
+            }
+            if (seen) break;
+            seenNdps[ndpIdx] = ndpOff;
+
+            uint32_t ndpSig = read_u32_le(buf + ndpOff);
+            if (ndpSig != 0x304D434E && ndpSig != 0x314D434E) break; // NCM0 / NCM1 (both NDP16)
+            uint16_t ndpLen = read_u16_le(buf + ndpOff + 4);
+            uint16_t nextNdp = read_u16_le(buf + ndpOff + 6);
+            if (ndpLen < 12 || (uint32_t)ndpOff + ndpLen > blockLen) break;
+
+            int hasCrc = (ndpSig == 0x314D434E);
+            for (uint32_t off = (uint32_t)ndpOff + 8; off + 4 <= (uint32_t)ndpOff + ndpLen; off += 4) {
+                uint16_t dIdx = read_u16_le(buf + off);
+                uint16_t dLen = read_u16_le(buf + off + 2);
                 if (dIdx == 0 && dLen == 0) break;
-                if ((uint32_t)dIdx + dLen <= nread && dLen >= 14) {
-                    handle_eth_frame(buf + dIdx, dLen);
+                if ((uint32_t)dIdx + dLen <= blockLen) {
+                    if (hasCrc) {
+                        if (dLen < 18) continue;
+                        dLen -= 4;
+                    }
+                    if (dLen >= 14) {
+                        handle_eth_frame(buf + dIdx, dLen);
+                    }
                 }
             }
             ndpOff = nextNdp;
@@ -772,19 +913,25 @@ static DWORD WINAPI tun_rx_thread(LPVOID param) {
             DWORD sz = 0;
             BYTE *pkt = pWintunReceivePacket(g_session, &sz);
             if (!pkt) {
-                if (GetLastError() == ERROR_NO_MORE_ITEMS) {
+                DWORD err = GetLastError();
+                if (err == ERROR_NO_MORE_ITEMS) {
                     if (count == 0) WaitForSingleObject(ev, 200);
                     break;
                 }
+                printf("[TUN] WintunReceivePacket failed: %lu\n", err);
+                trigger_shutdown();
                 free(pool);
-                return 0;
+                return 1;
             }
             if (sz >= 20 && (int)(sz + 14) <= SLOT_SZ) {
                 uint8_t ver = pkt[0] >> 4;
                 uint16_t etype = (ver == 4) ? 0x0800 : (ver == 6 ? 0x86DD : 0);
                 if (etype) {
+                    uint8_t peerMac[6];
+                    uint64_t packedMac = (uint64_t)InterlockedExchangeAdd64(&g_peerMacPacked, 0);
+                    memcpy(peerMac, &packedMac, 6);
                     uint8_t *dst = pool + (size_t)count * SLOT_SZ;
-                    memcpy(dst + 0, g_peerMac, 6);
+                    memcpy(dst + 0, peerMac, 6);
                     memcpy(dst + 6, WIN_MAC, 6);
                     dst[12] = (uint8_t)(etype >> 8);
                     dst[13] = (uint8_t)(etype & 0xFF);
@@ -818,16 +965,244 @@ static BOOL WINAPI ctrl_handler(DWORD type) {
     if (!(dst)) { printf("[ERR] Missing DLL proc: %s\n", (sym)); rc = 10; goto cleanup; } \
 } while (0)
 
+static void harden_dll_search_order(void) {
+    typedef BOOL (WINAPI *PFN_SetDefaultDllDirectories)(DWORD);
+    HMODULE hK32 = GetModuleHandleA("kernel32.dll");
+    if (hK32) {
+        PFN_SetDefaultDllDirectories pSetDef =
+            (PFN_SetDefaultDllDirectories)(void*)GetProcAddress(hK32, "SetDefaultDllDirectories");
+        if (pSetDef) {
+            /* LOAD_LIBRARY_SEARCH_APPLICATION_DIR (0x200) | LOAD_LIBRARY_SEARCH_SYSTEM32 (0x800) */
+            pSetDef(0x00000200u | 0x00000800u);
+        }
+    }
+}
+
+static HMODULE load_sys32_dll(const char *dllName) {
+    char sysDir[MAX_PATH] = {0}, fullPath[512] = {0};
+    UINT n = GetSystemDirectoryA(sysDir, sizeof(sysDir));
+    if (n == 0 || n >= sizeof(sysDir)) return NULL;
+    snprintf(fullPath, sizeof(fullPath), "%s\\%s", sysDir, dllName);
+    return LoadLibraryExA(fullPath, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
+}
+
+typedef struct _MB_WINTRUST_FILE_INFO {
+    DWORD cbStruct;
+    LPCWSTR pcwszFilePath;
+    HANDLE hFile;
+    GUID *pgKnownSubject;
+} MB_WINTRUST_FILE_INFO;
+
+typedef struct _MB_WINTRUST_DATA {
+    DWORD cbStruct;
+    LPVOID pPolicyCallbackData;
+    LPVOID pSIPClientData;
+    DWORD dwUIChoice;
+    DWORD fdwRevocationChecks;
+    DWORD dwUnionChoice;
+    union {
+        MB_WINTRUST_FILE_INFO *pFile;
+    } u;
+    DWORD dwStateAction;
+    HANDLE hWVTStateData;
+    WCHAR *pwszURLReference;
+    DWORD dwProvFlags;
+    DWORD dwUIContext;
+    LPVOID pSignatureSettings;
+} MB_WINTRUST_DATA;
+
+typedef LONG (WINAPI *PFN_WinVerifyTrust)(HWND, GUID*, LPVOID);
+
+static int verify_dll_authenticode(const char *dllPath) {
+    wchar_t wPath[512] = {0};
+    if (MultiByteToWideChar(CP_ACP, 0, dllPath, -1, wPath, 511) <= 0) return 0;
+
+    HMODULE hWvt = load_sys32_dll("wintrust.dll");
+    if (!hWvt) return 0;
+
+    PFN_WinVerifyTrust pWVT = (PFN_WinVerifyTrust)(void*)GetProcAddress(hWvt, "WinVerifyTrust");
+    if (!pWVT) {
+        FreeLibrary(hWvt);
+        return 0;
+    }
+
+    /* WINTRUST_ACTION_GENERIC_VERIFY_V2 */
+    GUID actionGuid = { 0x00aac56b, 0xcd44, 0x11d0, { 0x8c, 0xc2, 0x00, 0xc0, 0x4f, 0xc2, 0x95, 0xee } };
+    MB_WINTRUST_FILE_INFO fi;
+    ZeroMemory(&fi, sizeof(fi));
+    fi.cbStruct = sizeof(fi);
+    fi.pcwszFilePath = wPath;
+
+    MB_WINTRUST_DATA wd;
+    ZeroMemory(&wd, sizeof(wd));
+    wd.cbStruct = sizeof(wd);
+    wd.dwUIChoice = 2;          /* WTD_UI_NONE */
+    wd.fdwRevocationChecks = 0; /* WTD_REVOKE_NONE (offline-safe) */
+    wd.dwUnionChoice = 1;       /* WTD_CHOICE_FILE */
+    wd.u.pFile = &fi;
+    wd.dwStateAction = 1;       /* WTD_STATEACTION_VERIFY */
+    wd.dwProvFlags = 0x00001000u; /* WTD_CACHE_ONLY_URL_RETRIEVAL */
+
+    LONG status = pWVT((HWND)INVALID_HANDLE_VALUE, &actionGuid, &wd);
+    wd.dwStateAction = 2;       /* WTD_STATEACTION_CLOSE */
+    pWVT((HWND)INVALID_HANDLE_VALUE, &actionGuid, &wd);
+    FreeLibrary(hWvt);
+
+    if (status != 0) {
+        printf("[ERR] wintun.dll digital signature check failed (0x%08lx). Refusing to load untrusted DLL.\n",
+               (unsigned long)status);
+        return 0;
+    }
+    return 1;
+}
+
 static HMODULE load_wintun_dll(void) {
     char exeDir[MAX_PATH] = {0}, dllPath[512] = {0};
     get_exe_dir(exeDir, sizeof(exeDir));
     snprintf(dllPath, sizeof(dllPath), "%s\\wintun.dll", exeDir);
-    HMODULE h = LoadLibraryA(dllPath);
-    if (!h) h = LoadLibraryA("C:\\MacBridge\\wintun.dll");
-    return h;
+    DWORD attrs = GetFileAttributesA(dllPath);
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        return NULL;
+    }
+    if (!verify_dll_authenticode(dllPath)) {
+        return NULL;
+    }
+    return LoadLibraryExA(dllPath, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
+}
+
+static int run_sys32_tool(const char *exeName, const char *args, char *outBuf, DWORD outCap) {
+    char sysDir[MAX_PATH] = {0}, exePath[512] = {0}, cmdLine[2048] = {0};
+    UINT n = GetSystemDirectoryA(sysDir, sizeof(sysDir));
+    if (n == 0 || n >= sizeof(sysDir)) return -1;
+    snprintf(exePath, sizeof(exePath), "%s\\%s", sysDir, exeName);
+    snprintf(cmdLine, sizeof(cmdLine), "\"%s\" %s", exePath, args ? args : "");
+
+    HANDLE hRead = NULL, hWrite = NULL;
+    STARTUPINFOA si;
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&si, sizeof(si));
+    ZeroMemory(&pi, sizeof(pi));
+    si.cb = sizeof(si);
+
+    if (outBuf && outCap > 1) {
+        outBuf[0] = '\0';
+        SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
+        if (CreatePipe(&hRead, &hWrite, &sa, 0)) {
+            SetHandleInformation(hRead, HANDLE_FLAG_INHERIT, 0);
+            si.dwFlags = STARTF_USESTDHANDLES;
+            si.hStdOutput = hWrite;
+            si.hStdError = hWrite;
+            si.hStdInput = INVALID_HANDLE_VALUE;
+        }
+    }
+
+    BOOL ok = CreateProcessA(exePath, cmdLine, NULL, NULL, (hWrite != NULL), CREATE_NO_WINDOW, NULL, sysDir, &si, &pi);
+    if (hWrite) CloseHandle(hWrite);
+    if (!ok) {
+        if (hRead) CloseHandle(hRead);
+        return -1;
+    }
+
+    ULONGLONG startTick = GetTickCount64();
+    DWORD total = 0;
+    int timedOut = 0;
+
+    for (;;) {
+        if (hRead) {
+            DWORD avail = 0;
+            while (PeekNamedPipe(hRead, NULL, 0, NULL, &avail, NULL) && avail > 0) {
+                char discard[256];
+                DWORD rd = 0;
+                if (total + 1 < outCap) {
+                    DWORD capRem = outCap - 1 - total;
+                    DWORD toRead = avail < capRem ? avail : capRem;
+                    if (!ReadFile(hRead, outBuf + total, toRead, &rd, NULL) || rd == 0) break;
+                    total += rd;
+                } else {
+                    DWORD toRead = avail < sizeof(discard) ? avail : (DWORD)sizeof(discard);
+                    if (!ReadFile(hRead, discard, toRead, &rd, NULL) || rd == 0) break;
+                }
+            }
+        }
+        DWORD wr = WaitForSingleObject(pi.hProcess, 40);
+        if (wr == WAIT_OBJECT_0) {
+            if (hRead) {
+                DWORD avail = 0;
+                while (PeekNamedPipe(hRead, NULL, 0, NULL, &avail, NULL) && avail > 0 && total + 1 < outCap) {
+                    DWORD rd = 0;
+                    DWORD capRem = outCap - 1 - total;
+                    DWORD toRead = avail < capRem ? avail : capRem;
+                    if (!ReadFile(hRead, outBuf + total, toRead, &rd, NULL) || rd == 0) break;
+                    total += rd;
+                }
+            }
+            break;
+        }
+        if (GetTickCount64() - startTick > 12000ULL) {
+            timedOut = 1;
+            TerminateProcess(pi.hProcess, 1);
+            WaitForSingleObject(pi.hProcess, 1000);
+            break;
+        }
+    }
+
+    if (hRead) {
+        outBuf[total] = '\0';
+        CloseHandle(hRead);
+    }
+
+    DWORD exitCode = 1;
+    if (!timedOut) GetExitCodeProcess(pi.hProcess, &exitCode);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return timedOut ? -1 : (int)exitCode;
+}
+
+static DWORD WINAPI fw_setup_thread(LPVOID param) {
+    (void)param;
+    /* Ensure interface-scoped OmniFlow control/discovery (24810-24812), SMB (445), & Ping rules exist ONLY on MacBridge adapter */
+    const char *ensureRules =
+        "-NoProfile -NonInteractive -Command \""
+        "Remove-NetFirewallRule -DisplayName 'OmniFlow USB-Control-In' -ErrorAction SilentlyContinue; "
+        "New-NetFirewallRule -DisplayName 'OmniFlow USB-Control-In' -Direction Inbound -InterfaceAlias 'MacBridge' -Protocol TCP -LocalPort 24810,24811 -Action Allow -Profile Any -ErrorAction SilentlyContinue | Out-Null; "
+        "Remove-NetFirewallRule -DisplayName 'OmniFlow USB-Discovery-In' -ErrorAction SilentlyContinue; "
+        "New-NetFirewallRule -DisplayName 'OmniFlow USB-Discovery-In' -Direction Inbound -InterfaceAlias 'MacBridge' -Protocol UDP -LocalPort 24812 -Action Allow -Profile Any -ErrorAction SilentlyContinue | Out-Null; "
+        "if (-not (Get-NetFirewallRule -DisplayName 'MacBridge SMB-In' -ErrorAction SilentlyContinue)) { "
+        "New-NetFirewallRule -DisplayName 'MacBridge SMB-In' -Direction Inbound -InterfaceAlias 'MacBridge' -Protocol TCP -LocalPort 445 -Action Allow -Profile Any -ErrorAction SilentlyContinue | Out-Null }; "
+        "if (-not (Get-NetFirewallRule -DisplayName 'MacBridge Ping-In' -ErrorAction SilentlyContinue)) { "
+        "New-NetFirewallRule -DisplayName 'MacBridge Ping-In' -Direction Inbound -InterfaceAlias 'MacBridge' -Protocol ICMPv4 -IcmpType 8 -Action Allow -Profile Any -ErrorAction SilentlyContinue | Out-Null }\"";
+    run_sys32_tool("WindowsPowerShell\\v1.0\\powershell.exe", ensureRules, NULL, 0);
+
+    int confirmedPrivate = 0;
+    for (int i = 0; i < 15 && g_running; i++) {
+        char out[256] = {0};
+        const char *psProf =
+            "-NoProfile -NonInteractive -Command \""
+            "$p = Get-NetConnectionProfile -InterfaceAlias 'MacBridge' -ErrorAction SilentlyContinue; "
+            "if ($p) { "
+            "if ($p.NetworkCategory -ne 'Private') { Set-NetConnectionProfile -InterfaceAlias 'MacBridge' -NetworkCategory Private -ErrorAction SilentlyContinue }; "
+            "$p2 = Get-NetConnectionProfile -InterfaceAlias 'MacBridge' -ErrorAction SilentlyContinue; "
+            "if ($p2) { Write-Output $p2.NetworkCategory } }\"";
+        run_sys32_tool("WindowsPowerShell\\v1.0\\powershell.exe", psProf, out, sizeof(out));
+        if (strstr(out, "Private") != NULL) {
+            confirmedPrivate = 1;
+            break;
+        }
+        if (g_stopEvent) {
+            if (WaitForSingleObject(g_stopEvent, 1000) == WAIT_OBJECT_0) break;
+        } else {
+            Sleep(1000);
+        }
+    }
+
+    if (g_running) {
+        printf("[FW] Profile=%s\n", confirmedPrivate ? "Private" : "Public (Scoped rules active)");
+    }
+    return 0;
 }
 
 int main(int argc, char **argv) {
+    harden_dll_search_order();
     SetConsoleOutputCP(65001);
     setvbuf(stdout, NULL, _IONBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);
@@ -846,6 +1221,11 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--restore") == 0) doRestore = 1;
     }
 
+    if (pairIdx < 0 || pairIdx > 3) {
+        printf("[ERR] Invalid --pair %d (must be 0..3)\n", pairIdx);
+        return 1;
+    }
+
     int elev = mb_ensure_admin(argc, argv);
     if (elev > 0) return 0;
     if (elev < 0) return 1;
@@ -855,7 +1235,7 @@ int main(int argc, char **argv) {
     }
 
     printf("============================================================\n");
-    printf(" MacBridge One-Click (Auto-Detect + Built-in WinUSB + Wintun)\n");
+    printf(" OmniFlow USB-C Tunnel (Auto-Detect + WinUSB + Wintun)\n");
     printf("============================================================\n");
 
     int rc = 0;
@@ -864,10 +1244,12 @@ int main(int argc, char **argv) {
     WINUSB_INTERFACE_HANDLE hIfs[8] = {0};
     int totalIfs = 0;
     WINTUN_ADAPTER_HANDLE adap = NULL;
-    HANDLE tRx = NULL, tTx = NULL;
+    HANDLE tRx = NULL, tTx = NULL, tFw = NULL;
     BOOL txLockInit = FALSE;
 
-    g_stopEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
+    char stopEvName[64];
+    snprintf(stopEvName, sizeof(stopEvName), "Local\\MacBridgeStop_%lu", GetCurrentProcessId());
+    g_stopEvent = CreateEventA(NULL, TRUE, FALSE, stopEvName);
     SetConsoleCtrlHandler(ctrl_handler, TRUE);
 
     if (!guidArg) {
@@ -882,7 +1264,7 @@ int main(int argc, char **argv) {
         goto cleanup;
     }
 
-    hWinUsbDll = LoadLibraryA("winusb.dll");
+    hWinUsbDll = load_sys32_dll("winusb.dll");
     hWintunDll = load_wintun_dll();
     if (!hWinUsbDll || !hWintunDll) {
         printf("[ERR] Failed to load DLLs: winusb=%p wintun=%p err=%lu\n", (void*)hWinUsbDll, (void*)hWintunDll, GetLastError());
@@ -899,6 +1281,8 @@ int main(int argc, char **argv) {
     LOAD_PROC(pWinUsb_ControlTransfer, hWinUsbDll, "WinUsb_ControlTransfer", PFN_WinUsb_ControlTransfer);
     LOAD_PROC(pWinUsb_ReadPipe, hWinUsbDll, "WinUsb_ReadPipe", PFN_WinUsb_ReadPipe);
     LOAD_PROC(pWinUsb_WritePipe, hWinUsbDll, "WinUsb_WritePipe", PFN_WinUsb_WritePipe);
+    pWinUsb_SetPipePolicy = (PFN_WinUsb_SetPipePolicy)(void*)GetProcAddress(hWinUsbDll, "WinUsb_SetPipePolicy");
+    pWinUsb_AbortPipe     = (PFN_WinUsb_AbortPipe)(void*)GetProcAddress(hWinUsbDll, "WinUsb_AbortPipe");
 
     LOAD_PROC(pWintunCreateAdapter, hWintunDll, "WintunCreateAdapter", PFN_WintunCreateAdapter);
     LOAD_PROC(pWintunCloseAdapter, hWintunDll, "WintunCloseAdapter", PFN_WintunCloseAdapter);
@@ -935,7 +1319,7 @@ int main(int argc, char **argv) {
         if (is_usb_disconnect_err(err)) {
             printf("[USB] Cable disconnected during tunnel setup (err=%lu), stopping...\n", err);
         } else {
-            printf("[ERR] CreateFile failed: %lu (if 5, close any existing MacBridge instance)\n", err);
+            printf("[ERR] CreateFile failed: %lu (if 5, close any existing omniflow-usb/MacBridge instance)\n", err);
         }
         rc = 3;
         goto cleanup;
@@ -971,11 +1355,21 @@ int main(int argc, char **argv) {
 
     WINUSB_SETUP_PACKET sp = {0xA1, 0x80, 0, (USHORT)ctrlIdx, sizeof(g_ntb)};
     ULONG xfer = 0;
-    if (pWinUsb_ControlTransfer(hCtrl, sp, (PUCHAR)&g_ntb, sizeof(g_ntb), &xfer, NULL)) {
+    ZeroMemory(&g_ntb, sizeof(g_ntb));
+    if (pWinUsb_ControlTransfer(hCtrl, sp, (PUCHAR)&g_ntb, sizeof(g_ntb), &xfer, NULL) &&
+        xfer == sizeof(g_ntb) && g_ntb.wLength == 0x1C) {
+        if (!is_pow2_u16(g_ntb.wNdpOutAlignment) || g_ntb.wNdpOutAlignment < 4 || g_ntb.wNdpOutAlignment > 64) {
+            g_ntb.wNdpOutAlignment = 4;
+        }
+        if (!is_pow2_u16(g_ntb.wNdpOutDivisor) || g_ntb.wNdpOutDivisor < 4 || g_ntb.wNdpOutDivisor > 64) {
+            g_ntb.wNdpOutDivisor = 4;
+        }
+        g_ntb.wNdpOutPayloadRemainder %= g_ntb.wNdpOutDivisor;
         printf("[NCM] NTB params: inMax=%u outMax=%u outAlign=%u outDiv=%u maxDgram=%u\n",
                g_ntb.dwNtbInMaxSize, g_ntb.dwNtbOutMaxSize, g_ntb.wNdpOutAlignment,
                g_ntb.wNdpOutDivisor, g_ntb.wNtbOutMaxDatagrams);
     } else {
+        ZeroMemory(&g_ntb, sizeof(g_ntb));
         g_ntb.dwNtbInMaxSize = 16384;
         g_ntb.dwNtbOutMaxSize = 16384;
         g_ntb.wNdpOutAlignment = 4;
@@ -1011,6 +1405,10 @@ int main(int argc, char **argv) {
             }
         }
     }
+    if (pWinUsb_SetPipePolicy) {
+        ULONG txTimeoutMs = 1000; /* 0x03 = PIPE_TRANSFER_TIMEOUT */
+        pWinUsb_SetPipePolicy(g_dataIf, g_epOut, 0x03, sizeof(txTimeoutMs), &txTimeoutMs);
+    }
 
     GUID adapGuid = {0x6b3a1201, 0x9c4e, 0x4b12, {0x9a, 0x11, 0x05, 0xac, 0x19, 0x02, 0x00, 0x01}};
     adap = pWintunCreateAdapter(L"MacBridge", L"MacBridge", &adapGuid);
@@ -1028,12 +1426,12 @@ int main(int argc, char **argv) {
 
     select_tunnel_subnet(pairIdx);
 
-    char netshCmd[256];
-    snprintf(netshCmd, sizeof(netshCmd),
-             "netsh interface ip set address name=\"MacBridge\" static %u.%u.%u.%u 255.255.255.0 >nul 2>&1",
+    char netshArgs[256];
+    snprintf(netshArgs, sizeof(netshArgs),
+             "interface ip set address name=\"MacBridge\" static %u.%u.%u.%u 255.255.255.0",
              WIN_IP[0], WIN_IP[1], WIN_IP[2], WIN_IP[3]);
-    system(netshCmd);
-    system("powershell -NoProfile -Command \"Set-NetConnectionProfile -InterfaceAlias 'MacBridge' -NetworkCategory Private -ErrorAction SilentlyContinue\" >nul 2>&1");
+    run_sys32_tool("netsh.exe", netshArgs, NULL, 0);
+    run_sys32_tool("netsh.exe", "interface ipv4 set subinterface \"MacBridge\" mtu=1500 store=active", NULL, 0);
 
     if (!g_running || !is_apple_usb_present()) {
         printf("[USB] Cable disconnected during tunnel setup, stopping...\n");
@@ -1042,10 +1440,10 @@ int main(int argc, char **argv) {
     }
 
     printf("------------------------------------------------------------\n");
-    printf("[READY] Windows IP : %u.%u.%u.%u / 24 (Private profile)\n", WIN_IP[0], WIN_IP[1], WIN_IP[2], WIN_IP[3]);
+    printf("[READY] Windows IP : %u.%u.%u.%u / 24\n", WIN_IP[0], WIN_IP[1], WIN_IP[2], WIN_IP[3]);
     printf("[READY] Mac IP     : %u.%u.%u.%u / 24 (Auto via DHCP)\n", MAC_IP[0], MAC_IP[1], MAC_IP[2], MAC_IP[3]);
     printf("[TIP]   Mac Finder Cmd+K -> smb://%u.%u.%u.%u\n", WIN_IP[0], WIN_IP[1], WIN_IP[2], WIN_IP[3]);
-    printf("[TIP]   Press Ctrl+C to stop (run MacBridge-Restore.exe to revert driver)\n");
+    printf("[TIP]   Press Ctrl+C to stop (run omniflow-restore.exe to revert driver)\n");
     printf("------------------------------------------------------------\n");
     printf("[OK] Tunnel UP (%u.%u.%u.%u <-> %u.%u.%u.%u)\n",
            WIN_IP[0], WIN_IP[1], WIN_IP[2], WIN_IP[3],
@@ -1055,6 +1453,12 @@ int main(int argc, char **argv) {
     txLockInit = TRUE;
     tRx = CreateThread(NULL, 0, usb_rx_thread, NULL, 0, NULL);
     tTx = CreateThread(NULL, 0, tun_rx_thread, NULL, 0, NULL);
+    if (!tRx || !tTx) {
+        printf("[ERR] Failed to start worker threads (%lu)\n", GetLastError());
+        rc = 9;
+        goto cleanup;
+    }
+    tFw = CreateThread(NULL, 0, fw_setup_thread, NULL, 0, NULL);
 
     while (g_running) {
         if (g_stopEvent) WaitForSingleObject(g_stopEvent, 2000);
@@ -1068,13 +1472,37 @@ int main(int argc, char **argv) {
 
 cleanup:
     InterlockedExchange(&g_running, 0);
+    if (g_stopEvent) SetEvent(g_stopEvent);
+    if (g_dataIf && pWinUsb_AbortPipe) {
+        pWinUsb_AbortPipe(g_dataIf, g_epIn);
+        pWinUsb_AbortPipe(g_dataIf, g_epOut);
+    }
     if (hFile != INVALID_HANDLE_VALUE) CancelIoEx(hFile, NULL);
     if (g_session && pWintunGetReadWaitEvent) {
         HANDLE tunEv = pWintunGetReadWaitEvent(g_session);
         if (tunEv) SetEvent(tunEv);
     }
-    if (tRx) { WaitForSingleObject(tRx, 3000); CloseHandle(tRx); }
-    if (tTx) { WaitForSingleObject(tTx, 3000); CloseHandle(tTx); }
+
+    BOOL rxExited = TRUE, txExited = TRUE, fwExited = TRUE;
+    if (tRx) {
+        rxExited = (WaitForSingleObject(tRx, 5000) == WAIT_OBJECT_0);
+        CloseHandle(tRx);
+    }
+    if (tTx) {
+        txExited = (WaitForSingleObject(tTx, 5000) == WAIT_OBJECT_0);
+        CloseHandle(tTx);
+    }
+    if (tFw) {
+        fwExited = (WaitForSingleObject(tFw, 4000) == WAIT_OBJECT_0);
+        CloseHandle(tFw);
+    }
+
+    /* Only free shared WinUSB / Wintun / lock / event objects if all worker threads terminated cleanly (prevents UAF). */
+    if (!rxExited || !txExited || !fwExited) {
+        printf("[WARN] Worker thread teardown timed out; exiting process directly for safe OS reclaim.\n");
+        ExitProcess((UINT)rc);
+    }
+
     if (g_session && pWintunEndSession) { pWintunEndSession(g_session); g_session = NULL; }
     if (adap && pWintunCloseAdapter) { pWintunCloseAdapter(adap); adap = NULL; }
     if (txLockInit) DeleteCriticalSection(&g_txLock);

@@ -100,6 +100,21 @@ public sealed partial class DeskflowTransport : IDisposable
 
     public static bool IsUsbBridgeIp(string ip) => UsbPrefixes.Any(p => ip.StartsWith(p, StringComparison.Ordinal));
 
+    public static bool IsAuthorizedUsbPeer(string remoteIp, string localIp)
+    {
+        if (!IsUsbBridgeIp(remoteIp)) return false;
+        var remoteParts = remoteIp.Split('.');
+        if (remoteParts.Length != 4) return false;
+        string prefix3 = $"{remoteParts[0]}.{remoteParts[1]}.{remoteParts[2]}.";
+        if (!string.IsNullOrEmpty(localIp) && localIp != "auto" && !localIp.StartsWith(prefix3, StringComparison.Ordinal))
+            return false;
+
+        return EnumerateLocalIPv4().Any(n =>
+            n.Ip.StartsWith(prefix3, StringComparison.Ordinal) &&
+            IsUsbBridgeIp(n.Ip) &&
+            (string.IsNullOrEmpty(n.Mask) || n.Mask == "255.255.255.0"));
+    }
+
     public void Start()
     {
         EnsureLanCertificate();
@@ -440,8 +455,10 @@ public sealed partial class DeskflowTransport : IDisposable
     {
         try
         {
-            _rawListener = new TcpListener(IPAddress.Any, DeskflowPorts.RawUsbTcp);
-            _rawListener.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+            _rawListener = new TcpListener(IPAddress.Any, DeskflowPorts.RawUsbTcp)
+            {
+                ExclusiveAddressUse = true
+            };
             _rawListener.Start();
             LogMessage?.Invoke($"[NET] USB-C 极速直连免加密端口已监听 :{DeskflowPorts.RawUsbTcp}");
             _ = AcceptLoopAsync(_rawListener, isTls: false, _cts.Token);
@@ -456,8 +473,10 @@ public sealed partial class DeskflowTransport : IDisposable
     {
         try
         {
-            _tlsListener = new TcpListener(IPAddress.Any, DeskflowPorts.LanTlsTcp);
-            _tlsListener.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+            _tlsListener = new TcpListener(IPAddress.Any, DeskflowPorts.LanTlsTcp)
+            {
+                ExclusiveAddressUse = true
+            };
             _tlsListener.Start();
             LogMessage?.Invoke($"[TLS] 局域网 TLS 1.3 加密端口已监听 :{DeskflowPorts.LanTlsTcp}");
             _ = AcceptLoopAsync(_tlsListener, isTls: true, _cts.Token);
@@ -493,9 +512,7 @@ public sealed partial class DeskflowTransport : IDisposable
             string localIp = (client.Client.LocalEndPoint as IPEndPoint)?.Address.ToString() ?? "auto";
             if (!isTls)
             {
-                bool validUsbPeer = IsUsbBridgeIp(remoteIp);
-                bool validUsbLocal = localIp == "auto" || string.IsNullOrEmpty(localIp) || IsUsbBridgeIp(localIp);
-                if (!validUsbPeer || !validUsbLocal)
+                if (!IsAuthorizedUsbPeer(remoteIp, localIp))
                 {
                     LogMessage?.Invoke($"[SECURITY] 拒绝非 USB 直连网段访问免加密端口 {DeskflowPorts.RawUsbTcp}: remote={remoteIp} local={localIp}");
                     try { client.Dispose(); } catch { }

@@ -1,3 +1,6 @@
+// Copyright (c) 2026 KSLengYu
+// SPDX-License-Identifier: GPL-3.0-only
+
 #define _CRT_SECURE_NO_WARNINGS
 #include <winsock2.h>
 #include <ws2tcpip.h>

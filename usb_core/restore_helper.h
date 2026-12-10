@@ -1,3 +1,6 @@
+// Copyright (c) 2026 KSLengYu
+// SPDX-License-Identifier: GPL-3.0-only
+
 #ifndef MACBRIDGE_RESTORE_HELPER_H
 #define MACBRIDGE_RESTORE_HELPER_H
 

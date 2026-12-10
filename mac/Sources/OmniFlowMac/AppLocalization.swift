@@ -1,3 +1,6 @@
+// Copyright (c) 2026 KSLengYu
+// SPDX-License-Identifier: GPL-3.0-only
+
 import SwiftUI
 import AppKit
 

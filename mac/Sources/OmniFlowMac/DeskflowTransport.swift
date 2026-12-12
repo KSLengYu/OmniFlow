@@ -507,15 +507,16 @@ final class DeskflowTransport: @unchecked Sendable {
                 continue
             }
             let id = "\(isUsb ? "usb" : "lan")_\(loc.isEmpty ? "auto" : loc)_\(peerIp)"
+            let pendingStaleSec: TimeInterval = isUsb ? 2.0 : 6.0
             var stalePending: PeerLinkSession?
             stateLock.lock()
-            if let existing = links[id], !existing.isReady, Date().timeIntervalSince(existing.createdAt) > 6.0 {
+            if let existing = links[id], !existing.isReady, Date().timeIntervalSince(existing.createdAt) > pendingStaleSec {
                 links.removeValue(forKey: id)
                 stalePending = existing
             }
             let exists = links[id] != nil || links.values.contains(where: {
                 $0.peerIp == peerIp && $0.isUsbBridge == isUsb && ($0.localIp == loc || loc.isEmpty) &&
-                ($0.isReady || Date().timeIntervalSince($0.createdAt) <= 6.0)
+                ($0.isReady || Date().timeIntervalSince($0.createdAt) <= pendingStaleSec)
             })
             if exists {
                 stateLock.unlock()

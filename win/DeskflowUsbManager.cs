@@ -26,6 +26,10 @@ public sealed partial class DeskflowService
     private long _lastUsbStatUiMs = 0;
     private long _lastUsbStatRx = -1;
     private long _lastUsbStatTx = -1;
+    private string _activeUsbWinIp = DeskflowUsbConstants.WinUsbIp;
+    private string _activeUsbMacIp = DeskflowUsbConstants.MacUsbIp;
+    private bool _usbFirewallReady = false;
+    private DateTime _usbTunnelUpUtc = DateTime.MinValue;
 
     private void StartUsbHardwareProbeLoop()
     {
@@ -78,6 +82,11 @@ public sealed partial class DeskflowService
         if (UsbProcessRunning && _usbTunnelProcess != null && !_usbTunnelProcess.HasExited) return;
         int opSeq = ++_usbOpSeq;
         _suppressUsbIdleProbeHeadlineUntilUtc = DateTime.MinValue;
+        _activeUsbWinIp = DeskflowUsbConstants.WinUsbIp;
+        _activeUsbMacIp = DeskflowUsbConstants.MacUsbIp;
+        _usbFirewallReady = false;
+        _usbTunnelUpUtc = DateTime.MinValue;
+        Transport.LastUsbHandshakeIssue = "";
         UsbActionBusy = true;
         UsbStateTone = "working";
         UsbConnectProgress = 0.18;
@@ -225,15 +234,48 @@ public sealed partial class DeskflowService
         }
         else if (line.Contains("Tunnel UP", StringComparison.OrdinalIgnoreCase) || line.Contains("10.13.37.2", StringComparison.OrdinalIgnoreCase))
         {
+            var mIps = System.Text.RegularExpressions.Regex.Match(line, @"Tunnel UP\s*\(([0-9.]+)\s*<->\s*([0-9.]+)\)", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+            if (mIps.Success)
+            {
+                _activeUsbWinIp = mIps.Groups[1].Value;
+                _activeUsbMacIp = mIps.Groups[2].Value;
+            }
+            if (_usbTunnelUpUtc == DateTime.MinValue)
+                _usbTunnelUpUtc = DateTime.UtcNow;
+
             UsbActionBusy = false;
             UsbStateTone = "working";
             UsbConnectProgress = Math.Max(UsbConnectProgress, 0.88);
             UsbProgressCeil = Math.Max(UsbProgressCeil, 0.97);
             UsbHeadline = AppLoc.T("Wintun 隧道已启动，正在与 Mac 建连...", "Wintun tunnel UP, handshaking with Mac...");
-            UsbSubline = AppLoc.T("本机 10.13.37.2 已就绪，正在握手 Mac 端 (10.13.37.1:24810)", "10.13.37.2 active, connecting to Mac (10.13.37.1:24810)");
+            UsbSubline = AppLoc.T($"本机 {_activeUsbWinIp} 已就绪，正在握手 Mac 端 ({_activeUsbMacIp}:24810)", $"{_activeUsbWinIp} active, connecting to Mac ({_activeUsbMacIp}:24810)");
             UsbActionHint = AppLoc.T("步骤 3/3 · Wintun 隧道已运行，正在自动建立高速传输通道...", "Step 3/3 · Wintun tunnel running, establishing data channel...");
-            Transport.AddManualPeerIp(DeskflowUsbConstants.MacUsbIp);
-            RefreshNicChannels(DeskflowUsbConstants.WinUsbIp, DeskflowUsbConstants.MacUsbIp, UsbSpeedMbps > 0 ? UsbSpeedMbps : DeskflowUsbConstants.DefaultUsbSpeedMbps);
+            string winIpSnap = _activeUsbWinIp;
+            string macIpSnap = _activeUsbMacIp;
+            _ = Task.Run(() =>
+            {
+                DeskflowTransport.RefreshLocalNicCacheSync();
+                Transport.AddManualPeerIp(macIpSnap);
+                Transport.ReconnectChannel("USB-C NCM", winIpSnap, macIpSnap);
+            });
+            RefreshNicChannels(_activeUsbWinIp, _activeUsbMacIp, UsbSpeedMbps > 0 ? UsbSpeedMbps : DeskflowUsbConstants.DefaultUsbSpeedMbps);
+        }
+        else if (line.Contains("[DHCP] Sent ACK ->", StringComparison.OrdinalIgnoreCase) || line.Contains("[FW] Profile=", StringComparison.OrdinalIgnoreCase))
+        {
+            if (line.Contains("[FW] Profile=", StringComparison.OrdinalIgnoreCase))
+            {
+                _usbFirewallReady = true;
+                if (_usbTunnelUpUtc == DateTime.MinValue)
+                    _usbTunnelUpUtc = DateTime.UtcNow;
+            }
+            string winIpSnap = _activeUsbWinIp;
+            string macIpSnap = _activeUsbMacIp;
+            _ = Task.Run(() =>
+            {
+                DeskflowTransport.RefreshLocalNicCacheSync();
+                Transport.ReconnectChannel("USB-C NCM", winIpSnap, macIpSnap);
+            });
+            RefreshNicChannels(_activeUsbWinIp, _activeUsbMacIp, UsbSpeedMbps > 0 ? UsbSpeedMbps : DeskflowUsbConstants.DefaultUsbSpeedMbps);
         }
         else if (line.Contains("[FATAL]", StringComparison.OrdinalIgnoreCase) || line.Contains("[ERR]", StringComparison.OrdinalIgnoreCase))
         {
@@ -250,6 +292,9 @@ public sealed partial class DeskflowService
     {
         int opSeq = ++_usbOpSeq;
         _pendingRestoreComplete = alsoRestoreAppleDriver;
+        _usbFirewallReady = false;
+        _usbTunnelUpUtc = DateTime.MinValue;
+        Transport.LastUsbHandshakeIssue = "";
 
         // Immediately drop USB transport links & failover to Ethernet/LAN BEFORE tearing down Wintun/WinUSB so KVM/transfers never stall!
         Transport.DisconnectChannel("USB-C NCM", DeskflowUsbConstants.WinUsbIp);

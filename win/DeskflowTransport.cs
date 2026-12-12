@@ -68,6 +68,7 @@ public sealed partial class DeskflowTransport : IDisposable
     private readonly ConcurrentDictionary<string, DateTime> _lastPairingNotify = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, string> _discoveredHostByIp = new();
     private volatile bool _manuallyPausedAll = false;
+    public volatile string LastUsbHandshakeIssue = "";
     private int _activeBulkTransfers = 0;
     private string? _lastControlLinkId;
 
@@ -620,7 +621,7 @@ public sealed partial class DeskflowTransport : IDisposable
                 client.ReceiveBufferSize = 512 * 1024;
 
                 using var connectCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
-                connectCts.CancelAfter(TimeSpan.FromMilliseconds(4500));
+                connectCts.CancelAfter(TimeSpan.FromMilliseconds(isUsb ? 1200 : 4500));
                 int port = isUsb ? DeskflowPorts.RawUsbTcp : DeskflowPorts.LanTlsTcp;
                 await client.ConnectAsync(IPAddress.Parse(peerIp), port, connectCts.Token);
 
@@ -653,6 +654,7 @@ public sealed partial class DeskflowTransport : IDisposable
                     session.Dispose();
                     continue;
                 }
+                if (isUsb) LastUsbHandshakeIssue = "";
                 LogMessage?.Invoke($"[LINK] 已连接 Mac 对端 {peerIp} (本机 {loc.IfaceName} {actualLocal} · {(isUsb ? "USB 点对点免加密" : "TLS 1.3 加密")})");
                 await session.SendJsonAsync(DeskflowMsgType.Hello, BuildHelloPayload());
                 await SendPingAsync(session);
@@ -661,7 +663,18 @@ public sealed partial class DeskflowTransport : IDisposable
             catch (Exception ex)
             {
                 try { client?.Dispose(); } catch { }
-                if (!isUsb && _knownPeerIps.ContainsKey(peerIp))
+                if (isUsb)
+                {
+                    string nextIssue = ex is System.Net.Sockets.SocketException se && se.SocketErrorCode == System.Net.Sockets.SocketError.ConnectionRefused
+                        ? "refused"
+                        : "timeout";
+                    if (LastUsbHandshakeIssue != nextIssue)
+                    {
+                        LastUsbHandshakeIssue = nextIssue;
+                        LinksUpdated?.Invoke();
+                    }
+                }
+                else if (_knownPeerIps.ContainsKey(peerIp))
                     LogMessage?.Invoke($"[ERR] 出站连接 {peerIp} ({loc.IfaceName} {loc.Ip}) 失败: {ex.Message}");
             }
             finally

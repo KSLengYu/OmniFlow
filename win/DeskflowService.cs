@@ -768,10 +768,29 @@ public sealed partial class DeskflowService : IDisposable
             UsbConnectProgress = Math.Max(UsbConnectProgress, 0.88);
             UsbProgressCeil = Math.Max(UsbProgressCeil, 0.97);
             UsbStateTone = "working";
-            UsbHeadline = AppLoc.T("USB 虚拟网卡已就绪，正在握手...", "USB adapter ready, handshaking...");
-            UsbSubline = AppLoc.T("已分配 10.13.37.2 隧道接口，正在等待 Mac 端 (10.13.37.1) 响应端口 24810", "Assigned 10.13.37.2 interface; waiting for Mac (10.13.37.1) on port 24810");
-            UsbStatusText = AppLoc.T("USB 虚拟网卡已就绪，正在与 Mac 对端握手建连 (10.13.37.x)...", "USB adapter ready, handshaking with Mac (10.13.37.x)...");
-            UsbActionHint = AppLoc.T("步骤 3/3 · 正在完成端口 24810 点对点链路握手...", "Step 3/3 · Completing port 24810 P2P handshake...");
+            bool macTimedOut = _usbFirewallReady && _usbTunnelUpUtc != DateTime.MinValue && (DateTime.UtcNow - _usbTunnelUpUtc).TotalSeconds >= 3.0;
+            bool macRefused = string.Equals(Transport.LastUsbHandshakeIssue, "refused", StringComparison.Ordinal);
+            if (macRefused)
+            {
+                UsbHeadline = AppLoc.T("USB 底层已就绪，Mac 端软件未响应", "USB tunnel ready — Mac OmniFlow not listening");
+                UsbSubline = AppLoc.T($"本机 {_activeUsbWinIp} 与防火墙已就绪，但 Mac ({_activeUsbMacIp}:24810) 拒绝连接；请确认 Mac 端已启动 OmniFlow", $"{_activeUsbWinIp} & firewall ready, but Mac ({_activeUsbMacIp}:24810) refused connection — open OmniFlow on Mac");
+                UsbStatusText = AppLoc.T($"USB 底层就绪，未连上 Mac 端 :24810（请启动 Mac 端 OmniFlow）", $"USB ready; Mac :24810 refused connection");
+                UsbActionHint = AppLoc.T("步骤 3/3 · 等待 Mac 端 OmniFlow 启动并监听 :24810...", "Step 3/3 · Waiting for Mac OmniFlow to listen on :24810...");
+            }
+            else if (macTimedOut)
+            {
+                UsbHeadline = AppLoc.T("USB 底层已就绪，等待 Mac 端响应...", "USB tunnel ready — waiting for Mac :24810");
+                UsbSubline = AppLoc.T($"本机 {_activeUsbWinIp}（Private 防火墙）已就绪，但 {_activeUsbMacIp}:24810 暂无应答；请检查 Mac 端 OmniFlow 是否已打开并允许本地网络", $"{_activeUsbWinIp} (Private) is up, no reply from {_activeUsbMacIp}:24810 — check OmniFlow & Local Network on Mac");
+                UsbStatusText = AppLoc.T($"USB 网卡与防火墙已就绪 ({_activeUsbWinIp})，等待 Mac 端 OmniFlow 响应...", $"USB & firewall ready ({_activeUsbWinIp}); waiting for Mac OmniFlow...");
+                UsbActionHint = AppLoc.T("步骤 3/3 · 防火墙已放行，请确认 Mac 端 OmniFlow 正在运行...", "Step 3/3 · Firewall ready; ensure OmniFlow is running on Mac...");
+            }
+            else
+            {
+                UsbHeadline = AppLoc.T("USB 虚拟网卡已就绪，正在握手...", "USB adapter ready, handshaking...");
+                UsbSubline = AppLoc.T($"已分配 {_activeUsbWinIp} 隧道接口，正在等待 Mac 端 ({_activeUsbMacIp}) 响应端口 24810", $"Assigned {_activeUsbWinIp} interface; waiting for Mac ({_activeUsbMacIp}) on port 24810");
+                UsbStatusText = AppLoc.T("USB 虚拟网卡已就绪，正在与 Mac 对端握手建连...", "USB adapter ready, handshaking with Mac...");
+                UsbActionHint = AppLoc.T("步骤 3/3 · 正在完成端口 24810 点对点链路握手...", "Step 3/3 · Completing port 24810 P2P handshake...");
+            }
         }
         else if (UsbProcessRunning && UsbStateTone is not ("stopping" or "completing"))
         {

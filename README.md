@@ -67,6 +67,8 @@ OmniFlow/
         └── build_win_installer.ps1     # 打包 OmniFlow-Windows-Setup.exe
 ```
 
+> **命名说明**：`Deskflow*` 源码文件名是早期原型沿用的内部命名；本项目为独立编写，与开源 Deskflow / Synergy 项目无隶属关系，也不包含其代码。
+
 ## 快速下载与安装
 
 前往 [Releases](https://github.com/KSLengYu/OmniFlow/releases) 下载对应安装包：
@@ -108,6 +110,6 @@ dotnet build -c Release
 
 ## 开源协议
 
-本项目基于 [GNU General Public License v3.0 (GPL-3.0)](./LICENSE) 开源。
+本项目基于 [GNU General Public License v3.0 only (GPL-3.0-only)](./LICENSE) 开源。
 
 Windows 端构建与发行包中包含的第三方组件（如 `libwdi`、`Wintun`）版权及协议声明见 [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)。

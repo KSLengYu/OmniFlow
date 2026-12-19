@@ -68,6 +68,8 @@ OmniFlow/
         └── build_win_installer.ps1     # Builds OmniFlow-Windows-Setup.exe
 ```
 
+> **Naming note**: `Deskflow*` source filenames are legacy internal names kept from early prototyping. OmniFlow is written independently, is unrelated to the Deskflow / Synergy project, and contains no code from it.
+
 ## Quick Install
 
 Download the installers from [Releases](https://github.com/KSLengYu/OmniFlow/releases):
@@ -109,6 +111,6 @@ dotnet build -c Release
 
 ## License
 
-Released under the [GNU General Public License v3.0 (GPL-3.0)](./LICENSE).
+Released under the [GNU General Public License v3.0 only (GPL-3.0-only)](./LICENSE).
 
 See [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md) for copyright and license notices covering third-party components (`libwdi`, `Wintun`) used in Windows builds and releases.

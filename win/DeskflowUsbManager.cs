@@ -3,6 +3,7 @@
 
 using System;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading.Tasks;
 using System.Windows.Threading;
@@ -30,6 +31,8 @@ public sealed partial class DeskflowService
     private string _activeUsbMacIp = DeskflowUsbConstants.MacUsbIp;
     private bool _usbFirewallReady = false;
     private DateTime _usbTunnelUpUtc = DateTime.MinValue;
+
+    private static bool IsArm64Host => RuntimeInformation.ProcessArchitecture == Architecture.Arm64;
 
     private void StartUsbHardwareProbeLoop()
     {
@@ -63,6 +66,18 @@ public sealed partial class DeskflowService
                 {
                     UsbHeadline = AppLoc.T("检测到 Mac USB-C NCM 设备，待连接", "Mac USB-C NCM detected — ready to connect");
                     UsbSubline = AppLoc.T($"物理端口已连接 ({probe.UsbSpeedLabel} · 驱动 {UsbDriverService})，点击「启动 USB 直连」即可建立 10.13.37.x 直连", $"Link attached ({probe.UsbSpeedLabel} · Driver {UsbDriverService}). Click Start USB Direct to connect 10.13.37.x.");
+                }
+            }
+            else if (IsArm64Host && !File.Exists(Path.Combine(AppContext.BaseDirectory, "omniflow-usb.exe")))
+            {
+                UsbHardwareSummary = AppLoc.T("Windows ARM64 原生模式（局域网 / 虚拟网卡）", "Windows ARM64 Native (LAN / VM NIC)");
+                UsbDriverService = AppLoc.T("无需 USB 驱动", "Not required");
+                UsbSpeedLabel = AppLoc.T("高速内网直连", "High-speed LAN/VM");
+                UsbSpeedMbps = 0;
+                if (!UsbProcessRunning && !UsbActionBusy && UsbStateTone == "waiting" && DateTime.UtcNow > _suppressUsbIdleProbeHeadlineUntilUtc)
+                {
+                    UsbHeadline = AppLoc.T("Windows ARM64 使用局域网 / 虚拟网卡直连", "Windows ARM64 uses LAN / VM NIC");
+                    UsbSubline = AppLoc.T("已自动启用 TLS 1.3 局域网/虚拟机网卡通道，无需安装 omniflow-usb.exe 或 WinUSB 驱动", "TLS 1.3 LAN / VM virtual NIC is active; no omniflow-usb.exe or WinUSB driver required");
                 }
             }
             else
@@ -104,10 +119,20 @@ public sealed partial class DeskflowService
             UsbConnectProgress = 0.0;
             UsbProgressCeil = 0.0;
             UsbStateTone = "waiting";
-            UsbHeadline = AppLoc.T("未找到 USB 隧道组件 (omniflow-usb.exe)", "Missing USB backend (omniflow-usb.exe)");
-            UsbSubline = AppLoc.T("当前自动使用 LAN/Wi-Fi TLS 1.3 加密多通道传输", "Falling back to TLS 1.3 LAN/Wi-Fi encrypted multipath links");
-            UsbActionHint = AppLoc.T("缺少 omniflow-usb.exe，如需 USB 直连请确认安装目录完整", "Ensure omniflow-usb.exe exists in the installation folder");
-            AppendUsbLog("未找到 omniflow-usb.exe，跳过 USB 绑定");
+            if (IsArm64Host)
+            {
+                UsbHeadline = AppLoc.T("Windows ARM64 使用局域网 / 虚拟网卡直连", "Windows ARM64 uses LAN / VM NIC");
+                UsbSubline = AppLoc.T("ARM64 版本无需物理 USB-C 驱动，直接通过 TLS 1.3 局域网或 Mac 虚拟机网卡高速互联", "ARM64 build connects over TLS 1.3 LAN or Mac VM virtual NIC without WinUSB driver binding");
+                UsbActionHint = AppLoc.T("请在「网络通道」页使用自动发现或手动输入 Mac IP 连接", "Use auto-discovery or enter your Mac IP in Network Channels");
+                AppendUsbLog("ARM64 版本未附带 USB WinUSB 助手，继续使用 TLS 1.3 局域网/虚拟机通道");
+            }
+            else
+            {
+                UsbHeadline = AppLoc.T("未找到 USB 隧道组件 (omniflow-usb.exe)", "Missing USB backend (omniflow-usb.exe)");
+                UsbSubline = AppLoc.T("当前自动使用 LAN/Wi-Fi TLS 1.3 加密多通道传输", "Falling back to TLS 1.3 LAN/Wi-Fi encrypted multipath links");
+                UsbActionHint = AppLoc.T("缺少 omniflow-usb.exe，如需 USB 直连请确认安装目录完整", "Ensure omniflow-usb.exe exists in the installation folder");
+                AppendUsbLog("未找到 omniflow-usb.exe，跳过 USB 绑定");
+            }
             StateUpdated?.Invoke();
             return;
         }

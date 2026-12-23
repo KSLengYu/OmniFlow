@@ -75,7 +75,8 @@ OmniFlow/
 Download the installers from [Releases](https://github.com/KSLengYu/OmniFlow/releases):
 
 - **macOS Installer (Recommended)**: Open `OmniFlow-macOS-Installer.dmg` and run `OmniFlow Installer.app`. The universal GUI detects **Apple Silicon (`arm64`)** vs **Intel (`x86_64`)** automatically, installs the native bundle, clears quarantine metadata, and supports reinstall or one-click uninstall.
-- **Windows Installer**: Run `OmniFlow-Windows-Setup.exe` (requires `.NET 10 Desktop Runtime x64`) for custom install location, Desktop / Start Menu shortcuts, and Windows Apps & Features uninstaller registration.
+- **Windows x64 Installer**: Run `OmniFlow-Windows-Setup.exe` (requires `.NET 10 Desktop Runtime x64`) for custom install location, Desktop / Start Menu shortcuts, and Windows Apps & Features uninstaller registration.
+- **Windows ARM64 (Mac VMs / Snapdragon PCs)**: Run `OmniFlow-Windows-ARM64-Setup.exe` or extract `OmniFlow-Windows-ARM64-Portable.zip` (requires `.NET 10 Desktop Runtime Arm64`). Uses TLS 1.3 over LAN or VM virtual NIC without bundling `omniflow-usb.exe` / WinUSB drivers. If Defender raises an `!ml` warning on the unsigned setup EXE, use the portable `.zip`.
 
 ## Building from Source
 
@@ -91,8 +92,11 @@ swift build -c release
 
 ```powershell
 cd win
-dotnet build -c Release
-.\bin\x64\Release\net10.0-windows\OmniFlow.exe --selftest
+dotnet publish -c Release -r win-x64 --self-contained false
+.\bin\Release\net10.0-windows\win-x64\publish\OmniFlow.exe --selftest
+
+# Windows ARM64
+dotnet publish -c Release -r win-arm64 --self-contained false
 ```
 
 ## Building Lightweight Installers (Outputs to `dist/`)
@@ -103,10 +107,14 @@ dotnet build -c Release
 ./installer/mac/build_mac_installer.sh
 ```
 
-### Windows Installer (Requires .NET 10 SDK & MinGW-w64 `g++` / `windres`)
+### Windows Installer & Portable ZIP (Requires .NET 10 SDK; prefers MSVC `cl.exe` / `rc.exe`, x64 also falls back to MinGW-w64)
 
 ```powershell
-.\installer\win\build_win_installer.ps1
+# x64
+.\installer\win\build_win_installer.ps1 -Arch x64
+
+# ARM64 (run in a VS ARM64 Developer Prompt; add -PortableOnly for zip only)
+.\installer\win\build_win_installer.ps1 -Arch arm64
 ```
 
 ## License

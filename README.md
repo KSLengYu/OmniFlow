@@ -74,7 +74,8 @@ OmniFlow/
 前往 [Releases](https://github.com/KSLengYu/OmniFlow/releases) 下载对应安装包：
 
 - **macOS 安装器（推荐）**：下载打开 `OmniFlow-macOS-Installer.dmg`，运行 `OmniFlow Installer.app`。安装器为 Universal 通用二进制，会自动识别当前 Mac 为 **Apple Silicon (`arm64`)** 还是 **Intel (`x86_64`)**，写入对应原生版本、自动清理隔离属性，并支持覆盖更新与一键卸载。
-- **Windows 安装器**：下载运行 `OmniFlow-Windows-Setup.exe`（需安装 `.NET 10 Desktop Runtime x64`），支持自定义目录、桌面/开始菜单快捷方式及“应用和功能”标准卸载。
+- **Windows x64 安装器**：下载运行 `OmniFlow-Windows-Setup.exe`（需安装 `.NET 10 Desktop Runtime x64`），支持自定义目录、桌面/开始菜单快捷方式及“应用和功能”标准卸载。
+- **Windows ARM64（Mac 虚拟机 / 骁龙 PC）**：下载运行 `OmniFlow-Windows-ARM64-Setup.exe` 或解压 `OmniFlow-Windows-ARM64-Portable.zip`（需安装 `.NET 10 Desktop Runtime Arm64`）。该版本走 TLS 1.3 局域网 / 虚拟机网卡互联，不捆绑 `omniflow-usb.exe` / WinUSB 驱动。如果 Defender 对未签名安装器报 `!ml` 误报，直接用便携 `.zip` 包解压运行 `OmniFlow.exe`。
 
 ## 从源码构建
 
@@ -90,8 +91,11 @@ swift build -c release
 
 ```powershell
 cd win
-dotnet build -c Release
-.\bin\x64\Release\net10.0-windows\OmniFlow.exe --selftest
+dotnet publish -c Release -r win-x64 --self-contained false
+.\bin\Release\net10.0-windows\win-x64\publish\OmniFlow.exe --selftest
+
+# Windows ARM64
+dotnet publish -c Release -r win-arm64 --self-contained false
 ```
 
 ## 构建轻量安装包（输出至 `dist/`）
@@ -102,10 +106,14 @@ dotnet build -c Release
 ./installer/mac/build_mac_installer.sh
 ```
 
-### Windows 安装器（需 .NET 10 SDK 与 MinGW-w64 `g++` / `windres`）
+### Windows 安装器与便携包（需 .NET 10 SDK；优先使用 MSVC `cl.exe` / `rc.exe`，x64 也可回退 MinGW-w64）
 
 ```powershell
-.\installer\win\build_win_installer.ps1
+# x64
+.\installer\win\build_win_installer.ps1 -Arch x64
+
+# ARM64（在 VS ARM64 Developer Prompt 中运行；也可加 -PortableOnly 只打 zip）
+.\installer\win\build_win_installer.ps1 -Arch arm64
 ```
 
 ## 开源协议

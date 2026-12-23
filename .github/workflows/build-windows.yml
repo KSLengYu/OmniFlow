@@ -1,0 +1,99 @@
+name: Build Windows (ARM64 & x64)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'win/**'
+      - 'installer/win/**'
+      - '.github/workflows/build-windows.yml'
+
+jobs:
+  build-windows-arm64:
+    runs-on: windows-11-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: arm64
+
+      - name: Build Windows ARM64 portable zip and installer
+        shell: pwsh
+        run: |
+          & .\installer\win\build_win_installer.ps1 -Arch arm64
+
+      - name: Run native ARM64 self-test
+        shell: pwsh
+        run: |
+          & .\installer\build\win-arm64\payload\OmniFlow.exe --selftest
+          if ($LASTEXITCODE -ne 0) { throw "ARM64 selftest failed with exit code $LASTEXITCODE" }
+
+      - name: Verify PE machine architecture (ARM64 = 0xAA64)
+        shell: pwsh
+        run: |
+          function Assert-PeMachine($path, $expected, $label) {
+            $bytes = [System.IO.File]::ReadAllBytes($path)
+            $peOffset = [BitConverter]::ToInt32($bytes, 0x3C)
+            $machine = [BitConverter]::ToUInt16($bytes, $peOffset + 4)
+            Write-Host ("{0}: PE machine = 0x{1:X4}" -f $path, $machine)
+            if ($machine -ne $expected) { throw "$path is not $label (got 0x$($machine.ToString('X4')))" }
+          }
+          Assert-PeMachine ".\installer\build\win-arm64\payload\OmniFlow.exe" 0xAA64 "ARM64"
+          Assert-PeMachine ".\dist\OmniFlow-Windows-ARM64-Setup.exe" 0xAA64 "ARM64"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-arm64
+          path: |
+            dist/OmniFlow-Windows-ARM64-Portable.zip
+            dist/OmniFlow-Windows-ARM64-Setup.exe
+
+  build-windows-x64:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Build Windows x64 portable zip and installer
+        shell: pwsh
+        run: |
+          & .\installer\win\build_win_installer.ps1 -Arch x64
+
+      - name: Run native x64 self-test
+        shell: pwsh
+        run: |
+          & .\installer\build\win-x64\payload\OmniFlow.exe --selftest
+          if ($LASTEXITCODE -ne 0) { throw "x64 selftest failed with exit code $LASTEXITCODE" }
+
+      - name: Verify PE machine architecture (AMD64 = 0x8664)
+        shell: pwsh
+        run: |
+          function Assert-PeMachine($path, $expected, $label) {
+            $bytes = [System.IO.File]::ReadAllBytes($path)
+            $peOffset = [BitConverter]::ToInt32($bytes, 0x3C)
+            $machine = [BitConverter]::ToUInt16($bytes, $peOffset + 4)
+            Write-Host ("{0}: PE machine = 0x{1:X4}" -f $path, $machine)
+            if ($machine -ne $expected) { throw "$path is not $label (got 0x$($machine.ToString('X4')))" }
+          }
+          Assert-PeMachine ".\installer\build\win-x64\payload\OmniFlow.exe" 0x8664 "AMD64"
+          Assert-PeMachine ".\dist\OmniFlow-Windows-Setup.exe" 0x8664 "AMD64"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64
+          path: |
+            dist/OmniFlow-Windows-x64-Portable.zip
+            dist/OmniFlow-Windows-Setup.exe

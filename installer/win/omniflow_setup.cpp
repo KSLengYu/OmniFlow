@@ -1,6 +1,7 @@
 // Copyright (c) 2026 KSLengYu
 // SPDX-License-Identifier: GPL-3.0-only
 
+#define _CRT_SECURE_NO_WARNINGS
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <commctrl.h>
@@ -9,6 +10,7 @@
 #include <shellapi.h>
 #include <setupapi.h>
 #include <winhttp.h>
+#include <objidl.h>
 #include <gdiplus.h>
 #include <objbase.h>
 #include <tlhelp32.h>
@@ -19,6 +21,9 @@
 #include <cstdio>
 
 #pragma comment(lib, "gdiplus.lib")
+#pragma comment(lib, "user32.lib")
+#pragma comment(lib, "gdi32.lib")
+#pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "setupapi.lib")
 #pragma comment(lib, "winhttp.lib")
 #pragma comment(lib, "comctl32.lib")
@@ -42,6 +47,14 @@ static const int IDR_PAYLOAD_CAB = 103;
 
 static const wchar_t* GITHUB_URL = L"https://github.com/KSLengYu/OmniFlow";
 static const wchar_t* DOTNET10_DL_URL = L"https://dotnet.microsoft.com/en-us/download/dotnet/10.0";
+
+#if defined(_M_ARM64) || defined(__aarch64__)
+static const wchar_t* ARCH_LABEL = L"Windows ARM64";
+static const wchar_t* DOTNET_ARCH_LABEL = L"Arm64";
+#else
+static const wchar_t* ARCH_LABEL = L"Windows x64";
+static const wchar_t* DOTNET_ARCH_LABEL = L"x64";
+#endif
 
 enum CtrlId {
     IDC_PATH_EDIT = 1001,
@@ -779,8 +792,8 @@ static void PaintWindow(HWND hwnd) {
         Gdiplus::RectF((float)S(178), (float)S(19), (float)S(56), (float)S(20)),
         Gdiplus::Color(255, 0x93, 0xC5, 0xFD), Gdiplus::StringAlignmentCenter, Gdiplus::StringAlignmentCenter);
 
-    std::wstring sub = T(L"\u8DE8\u8BBE\u5907\u952E\u9F20\u5171\u4EAB\u3001\u8FB9\u7F18\u4F20\u9001\u5E26\u4E0E USB-C \u76F4\u8FDE (Windows x64)",
-                         L"Cross-Device KVM, File Portal & USB-C Bridge (Windows x64)");
+    std::wstring sub = T(L"\u8DE8\u8BBE\u5907\u952E\u9F20\u5171\u4EAB\u3001\u8FB9\u7F18\u4F20\u9001\u5E26\u4E0E USB-C \u76F4\u8FDE (",
+                         L"Cross-Device KVM, File Portal & USB-C Bridge (") + std::wstring(ARCH_LABEL) + L")";
     DrawTextGdip(gfx, ff, sub, SF(12.5f), Gdiplus::FontStyleRegular,
         Gdiplus::RectF((float)S(78), (float)S(42), (float)(rc.right - S(188)), (float)S(20)),
         Gdiplus::Color(255, 0x94, 0xA3, 0xB8));
@@ -853,7 +866,9 @@ static void PaintWindow(HWND hwnd) {
 
     std::wstring dnText = g.dotnetReady
         ? T(L"\u2713 .NET 10 \u684C\u9762\u8FD0\u884C\u65F6\u5DF2\u5C31\u7EEA", L"\u2713 .NET 10 Desktop Runtime Ready")
-        : T(L"\u26A0 \u9700 .NET 10 \u8FD0\u884C\u65F6", L"\u26A0 Needs .NET 10 Runtime");
+        : (g.isEnglish
+            ? (std::wstring(L"\u26A0 Needs .NET 10 ") + DOTNET_ARCH_LABEL)
+            : (std::wstring(L"\u26A0 \u9700 .NET 10 ") + DOTNET_ARCH_LABEL + L" \u8FD0\u884C\u65F6"));
     Gdiplus::Color dnCol = g.dotnetReady
         ? Gdiplus::Color(255, 0x34, 0xD3, 0x99)
         : Gdiplus::Color(255, 0xFB, 0xBF, 0x24);

@@ -31,8 +31,8 @@ jobs:
       - name: Run native ARM64 self-test
         shell: pwsh
         run: |
-          & .\installer\build\win-arm64\payload\OmniFlow.exe --selftest
-          if ($LASTEXITCODE -ne 0) { throw "ARM64 selftest failed with exit code $LASTEXITCODE" }
+          $p = Start-Process -FilePath ".\installer\build\win-arm64\payload\OmniFlow.exe" -ArgumentList "--selftest" -Wait -PassThru -NoNewWindow
+          if ($p.ExitCode -ne 0) { throw "ARM64 selftest failed with exit code $($p.ExitCode)" }
 
       - name: Verify PE machine architecture (ARM64 = 0xAA64)
         shell: pwsh
@@ -75,8 +75,8 @@ jobs:
       - name: Run native x64 self-test
         shell: pwsh
         run: |
-          & .\installer\build\win-x64\payload\OmniFlow.exe --selftest
-          if ($LASTEXITCODE -ne 0) { throw "x64 selftest failed with exit code $LASTEXITCODE" }
+          $p = Start-Process -FilePath ".\installer\build\win-x64\payload\OmniFlow.exe" -ArgumentList "--selftest" -Wait -PassThru -NoNewWindow
+          if ($p.ExitCode -ne 0) { throw "x64 selftest failed with exit code $($p.ExitCode)" }
 
       - name: Verify PE machine architecture (AMD64 = 0x8664)
         shell: pwsh

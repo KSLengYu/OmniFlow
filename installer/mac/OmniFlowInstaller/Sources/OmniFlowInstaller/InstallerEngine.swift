@@ -74,6 +74,7 @@ final class InstallerViewModel: ObservableObject {
     @Published var lastActionWasUninstall = false
     @Published var existingInstalled = false
     @Published var authorDisplayName: String = "楞宇"
+    @Published var authorAvatar: NSImage?
 
     let l10n = InstallerL10n.shared
 
@@ -82,8 +83,13 @@ final class InstallerViewModel: ObservableObject {
         if !FileManager.default.isWritableFile(atPath: "/Applications") {
             destination = .userApplications
         }
+        if let bundledUrl = Bundle.main.url(forResource: "avatar", withExtension: "jpg"),
+           let bundledImg = NSImage(contentsOf: bundledUrl),
+           bundledImg.size.width > 0, bundledImg.size.height > 0 {
+            authorAvatar = bundledImg
+        }
         refreshInstalledState()
-        syncGitHubAuthorName()
+        syncGitHubProfile()
     }
 
     var resolvedArch: MacArch {
@@ -115,20 +121,48 @@ final class InstallerViewModel: ObservableObject {
         return machine.lowercased().contains("arm64") ? .arm64 : .x86_64
     }
 
-    private func syncGitHubAuthorName() {
+    private func syncGitHubProfile() {
         Task {
             guard let url = URL(string: "https://api.github.com/users/KSLengYu") else { return }
-            var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 3.0)
+            var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 4.0)
             req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+            req.setValue("OmniFlow-Installer/1.0", forHTTPHeaderField: "User-Agent")
             do {
                 let (data, resp) = try await URLSession.shared.data(for: req)
-                if let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
-                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                   let name = obj["name"] as? String, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    self.authorDisplayName = name
+                guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                    return
+                }
+                if let name = obj["name"] as? String {
+                    let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty {
+                        self.authorDisplayName = trimmed
+                    }
+                }
+                if let rawAvatarUrl = obj["avatar_url"] as? String,
+                   var comps = URLComponents(string: rawAvatarUrl),
+                   comps.scheme?.lowercased() == "https",
+                   let host = comps.host?.lowercased(),
+                   (host == "avatars.githubusercontent.com" || host.hasSuffix(".githubusercontent.com")) {
+                    var items = comps.queryItems ?? []
+                    if !items.contains(where: { $0.name == "s" }) {
+                        items.append(URLQueryItem(name: "s", value: "256"))
+                        comps.queryItems = items
+                    }
+                    if let avatarUrl = comps.url {
+                        var avReq = URLRequest(url: avatarUrl, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 4.0)
+                        avReq.setValue("OmniFlow-Installer/1.0", forHTTPHeaderField: "User-Agent")
+                        let (imgData, avResp) = try await URLSession.shared.data(for: avReq)
+                        if let avHttp = avResp as? HTTPURLResponse, (200..<300).contains(avHttp.statusCode),
+                           imgData.count > 0, imgData.count <= 2_097_152,
+                           let img = NSImage(data: imgData),
+                           img.size.width > 0, img.size.height > 0 {
+                            self.authorAvatar = img
+                        }
+                    }
                 }
             } catch {
-                // Keep offline fallback name
+                // Keep offline fallback name and bundled avatar
             }
         }
     }
@@ -226,6 +260,11 @@ final class InstallerViewModel: ObservableObject {
         if let url = URL(string: "https://github.com/KSLengYu/OmniFlow") {
             NSWorkspace.shared.open(url)
         }
+    }
+
+    func revealInstalledApp() {
+        let appUrl = URL(fileURLWithPath: destination.appPath)
+        NSWorkspace.shared.activateFileViewerSelecting([appUrl])
     }
 
     private nonisolated static func locatePayloadBundle(for arch: MacArch) -> URL? {

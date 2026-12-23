@@ -726,11 +726,11 @@ static void DrawCircularAvatar(
     gfx.SetClip(&clip);
 
     if (img && img->GetWidth() > 0 && img->GetHeight() > 0) {
-        REAL srcW = (REAL)img->GetWidth();
-        REAL srcH = (REAL)img->GetHeight();
-        REAL side = (srcW < srcH) ? srcW : srcH;
-        REAL srcX = (srcW - side) * 0.5f;
-        REAL srcY = (srcH - side) * 0.5f;
+        Gdiplus::REAL srcW = (Gdiplus::REAL)img->GetWidth();
+        Gdiplus::REAL srcH = (Gdiplus::REAL)img->GetHeight();
+        Gdiplus::REAL side = (srcW < srcH) ? srcW : srcH;
+        Gdiplus::REAL srcX = (srcW - side) * 0.5f;
+        Gdiplus::REAL srcY = (srcH - side) * 0.5f;
         gfx.DrawImage(img, dest, srcX, srcY, side, side, Gdiplus::UnitPixel);
     } else {
         Gdiplus::SolidBrush brFallback(Gdiplus::Color(255, 0x26, 0x2C, 0x38));

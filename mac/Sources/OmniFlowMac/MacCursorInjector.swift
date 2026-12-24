@@ -137,8 +137,8 @@ final class RemoteCursorInjector: @unchecked Sendable {
     private var bounds: [CGRect] = []
     private var injectAllowed: Bool = true
     private var remoteFocusActive: Bool = false
-    private var cursorHidden: Bool = false
-    private var hiddenDisplayIds: [CGDirectDisplayID] = []
+    private var hideCursorCount: Int = 0
+    private var lastEnterRemoteNs: UInt64 = 0
     private var bgCursorConfigured: Bool = false
     private var moveSeq: UInt64 = 0
     private var focusEpoch: UInt64 = 0
@@ -146,6 +146,7 @@ final class RemoteCursorInjector: @unchecked Sendable {
     private var injectedButtonsMask: UInt8 = 0
     private var pendingTiming: FocusTimingTrace?
     private var timingLogger: (@Sendable (String) -> Void)?
+    private var onUnexpectedRemoteMoveExit: (@Sendable () -> Void)?
     private let eventSource: CGEventSource? = {
         let src = CGEventSource(stateID: .privateState)
         src?.localEventsSuppressionInterval = 0.0
@@ -159,12 +160,18 @@ final class RemoteCursorInjector: @unchecked Sendable {
 
     var isCursorHidden: Bool {
         lock.lock(); defer { lock.unlock() }
-        return cursorHidden
+        return hideCursorCount > 0
     }
 
     func setTimingLogger(_ logger: (@Sendable (String) -> Void)?) {
         lock.lock()
         self.timingLogger = logger
+        lock.unlock()
+    }
+
+    func setOnUnexpectedRemoteMoveExit(_ handler: (@Sendable () -> Void)?) {
+        lock.lock()
+        self.onUnexpectedRemoteMoveExit = handler
         lock.unlock()
     }
 
@@ -188,23 +195,29 @@ final class RemoteCursorInjector: @unchecked Sendable {
     private typealias FnSetProp = @convention(c) (UInt32, UInt32, CFString, CFTypeRef) -> Int32
     private typealias FnSetSuppression = @convention(c) (Double) -> Int32
     private typealias FnSetFilter = @convention(c) (UInt32, UInt32) -> Int32
+    private typealias FnCursorIsVisible = @convention(c) () -> UInt32
     private static let fnMainConn: FnMainConn? = cgHandle.flatMap { dlsym($0, "CGSMainConnectionID") }.map { unsafeBitCast($0, to: FnMainConn.self) }
     private static let fnSetProp: FnSetProp? = cgHandle.flatMap { dlsym($0, "CGSSetConnectionProperty") }.map { unsafeBitCast($0, to: FnSetProp.self) }
     private static let fnSetSuppression: FnSetSuppression? = cgHandle.flatMap { dlsym($0, "CGSetLocalEventsSuppressionInterval") }.map { unsafeBitCast($0, to: FnSetSuppression.self) }
     private static let fnSetFilter: FnSetFilter? = cgHandle.flatMap { dlsym($0, "CGSetLocalEventsFilterDuringSupressionState") }.map { unsafeBitCast($0, to: FnSetFilter.self) }
+    private static let fnCursorIsVisible: FnCursorIsVisible? = cgHandle.flatMap { dlsym($0, "CGCursorIsVisible") }.map { unsafeBitCast($0, to: FnCursorIsVisible.self) }
 
     func ensureBackgroundCursorControl() {
         lock.lock()
-        ensureBackgroundCursorControlLocked()
+        ensureBackgroundCursorControlLocked(force: false)
         lock.unlock()
     }
 
-    private func ensureBackgroundCursorControlLocked() {
-        guard !bgCursorConfigured else { return }
+    private func ensureBackgroundCursorControlLocked(force: Bool = false) {
+        if bgCursorConfigured && !force { return }
         bgCursorConfigured = true
         guard let mainConn = Self.fnMainConn, let setProp = Self.fnSetProp else { return }
         let cid = mainConn()
         _ = setProp(cid, cid, "SetsCursorInBackground" as CFString, kCFBooleanTrue)
+    }
+
+    private func isSystemCursorVisibleLocked() -> Bool {
+        (Self.fnCursorIsVisible?() ?? 1) != 0
     }
 
     private func avoidSuppressionLocked() {
@@ -217,23 +230,40 @@ final class RemoteCursorInjector: @unchecked Sendable {
 
     func hideAndParkCursor(parkPoint: CGPoint) {
         lock.lock()
-        ensureBackgroundCursorControlLocked()
+        ensureBackgroundCursorControlLocked(force: true)
         avoidSuppressionLocked()
         remoteFocusActive = true
+        lastEnterRemoteNs = DispatchTime.now().uptimeNanoseconds
         CGAssociateMouseAndMouseCursorPosition(boolean_t(0))
         CGWarpMouseCursorPosition(parkPoint)
-        if !cursorHidden {
-            var ids = [CGDirectDisplayID](repeating: 0, count: 16)
-            var count: UInt32 = 0
-            if CGGetActiveDisplayList(16, &ids, &count) == .success && count > 0 {
-                hiddenDisplayIds = Array(ids.prefix(Int(count)))
-            } else {
-                hiddenDisplayIds = [CGMainDisplayID()]
+        if hideCursorCount == 0 || (isSystemCursorVisibleLocked() && hideCursorCount < 8) {
+            CGDisplayHideCursor(CGMainDisplayID())
+            hideCursorCount += 1
+        }
+        lock.unlock()
+    }
+
+    /// Re-enforces background cursor dissociation, exact park anchor, and hidden state on macOS 15/26
+    /// where WindowServer or third-party mouse drivers can silently slip or unhide the local pointer.
+    func enforceHiddenAndParked(parkPoint: CGPoint, eventLocation: CGPoint) {
+        lock.lock()
+        guard remoteFocusActive else {
+            lock.unlock()
+            return
+        }
+        CGAssociateMouseAndMouseCursorPosition(boolean_t(0))
+        if abs(eventLocation.x - parkPoint.x) > 0.5 || abs(eventLocation.y - parkPoint.y) > 0.5 {
+            avoidSuppressionLocked()
+            CGWarpMouseCursorPosition(parkPoint)
+        }
+        if isSystemCursorVisibleLocked() {
+            ensureBackgroundCursorControlLocked(force: true)
+            avoidSuppressionLocked()
+            CGWarpMouseCursorPosition(parkPoint)
+            if hideCursorCount < 8 {
+                CGDisplayHideCursor(CGMainDisplayID())
+                hideCursorCount += 1
             }
-            for did in hiddenDisplayIds {
-                CGDisplayHideCursor(did)
-            }
-            cursorHidden = true
         }
         lock.unlock()
     }
@@ -243,7 +273,7 @@ final class RemoteCursorInjector: @unchecked Sendable {
     @discardableResult
     func restoreCursorVisibilityIfNeeded(warpTo targetPoint: CGPoint? = nil) -> Bool {
         lock.lock()
-        ensureBackgroundCursorControlLocked()
+        ensureBackgroundCursorControlLocked(force: true)
         avoidSuppressionLocked()
         if let pt = targetPoint {
             CGWarpMouseCursorPosition(pt)
@@ -257,19 +287,20 @@ final class RemoteCursorInjector: @unchecked Sendable {
     }
 
     private func restoreVisibilityLocked() -> (wasHidden: Bool, showErrs: [Int32], assocErr: Int32) {
-        let wasHidden = cursorHidden
+        let wasHidden = hideCursorCount > 0
         var showErrs: [Int32] = []
         var assocErr: Int32 = 0
-        if wasHidden {
-            ensureBackgroundCursorControlLocked()
-            let toShow = hiddenDisplayIds.isEmpty ? [CGMainDisplayID()] : hiddenDisplayIds
-            for did in toShow {
-                showErrs.append(CGDisplayShowCursor(did).rawValue)
+        if wasHidden || remoteFocusActive {
+            ensureBackgroundCursorControlLocked(force: true)
+            while hideCursorCount > 0 {
+                showErrs.append(CGDisplayShowCursor(CGMainDisplayID()).rawValue)
+                hideCursorCount -= 1
             }
-            hiddenDisplayIds.removeAll()
-            cursorHidden = false
-            assocErr = CGAssociateMouseAndMouseCursorPosition(boolean_t(1)).rawValue
-        } else if remoteFocusActive {
+            var safetyShows = 0
+            while !isSystemCursorVisibleLocked() && safetyShows < 4 {
+                showErrs.append(CGDisplayShowCursor(CGMainDisplayID()).rawValue)
+                safetyShows += 1
+            }
             assocErr = CGAssociateMouseAndMouseCursorPosition(boolean_t(1)).rawValue
         }
         return (wasHidden, showErrs, assocErr)
@@ -342,23 +373,23 @@ final class RemoteCursorInjector: @unchecked Sendable {
         lock.lock()
         focusEpoch &+= 1
         let epoch = focusEpoch
-        let preHidden = cursorHidden
-        let preHiddenIds = hiddenDisplayIds
+        let preHidden = hideCursorCount > 0
+        let preHideCount = hideCursorCount
         let preRemoteActive = remoteFocusActive
         let preInjectAllowed = injectAllowed
         let preBoundsCount = bounds.count
 
-        let allowed = injectAllowed || cursorHidden
+        let allowed = injectAllowed || preHidden
         let entryPt = resolvePointLocked(bList: bounds, monitorIdx: monitorIdx, normX: normX, normY: normY)
 
-        ensureBackgroundCursorControlLocked()
+        ensureBackgroundCursorControlLocked(force: true)
         let tRestoreStart = DispatchTime.now().uptimeNanoseconds
-        if allowed && (cursorHidden || remoteFocusActive) {
+        if allowed && (preHidden || remoteFocusActive) {
             // Warp while still hidden/dissociated so showing cursor never flashes at parkedCursorPoint.
             CGWarpMouseCursorPosition(entryPt)
         }
-        remoteFocusActive = false
         let (wasHidden, showErrs, assocErr) = restoreVisibilityLocked()
+        remoteFocusActive = false
         avoidSuppressionLocked()
         let tCursorShown = DispatchTime.now().uptimeNanoseconds
 
@@ -392,7 +423,7 @@ final class RemoteCursorInjector: @unchecked Sendable {
             seq: stageSeq,
             t0Ns: recvNs,
             nowNs: tRestoreStart,
-            "prepareStart wasHidden=\(preHidden) hiddenIds=\(preHiddenIds) remoteActive=\(preRemoteActive) injectAllowed=\(preInjectAllowed) bounds=\(preBoundsCount)"
+            "prepareStart wasHidden=\(preHidden) hideCount=\(preHideCount) remoteActive=\(preRemoteActive) injectAllowed=\(preInjectAllowed) bounds=\(preBoundsCount)"
         )
         KvmStageTracer.shared.log(
             seq: stageSeq,
@@ -428,14 +459,29 @@ final class RemoteCursorInjector: @unchecked Sendable {
             }
             return
         }
+        var unexpectedExitCb: (@Sendable () -> Void)?
         let pt = resolvePointLocked(bList: bounds, monitorIdx: monitorIdx, normX: normX, normY: normY)
-        // Always ensure cursor is visible & associated BEFORE posting any coordinates
-        if cursorHidden || remoteFocusActive {
-            ensureBackgroundCursorControlLocked()
+        // Guard against stale in-flight mouseMoveAbs packets right after Mac actively entered remote focus
+        if remoteFocusActive {
+            let nowNs = DispatchTime.now().uptimeNanoseconds
+            if nowNs >= lastEnterRemoteNs && (nowNs - lastEnterRemoteNs) < 200_000_000 {
+                lock.unlock()
+                if let slot {
+                    KvmStageTracer.shared.log(seq: slot.seq, t0Ns: slot.t0Ns, nowNs: slot.nowNs, "moveInjectBlocked #\(slot.idx) reason=strayInFlightAfterEnterRemote")
+                }
+                return
+            }
+            ensureBackgroundCursorControlLocked(force: true)
             CGWarpMouseCursorPosition(pt)
             _ = restoreVisibilityLocked()
             avoidSuppressionLocked()
             remoteFocusActive = false
+            unexpectedExitCb = onUnexpectedRemoteMoveExit
+        } else if hideCursorCount > 0 {
+            ensureBackgroundCursorControlLocked(force: true)
+            CGWarpMouseCursorPosition(pt)
+            _ = restoreVisibilityLocked()
+            avoidSuppressionLocked()
         }
         let prevPt = lastInjectedPoint ?? pt
         let dx = pt.x - prevPt.x
@@ -472,6 +518,7 @@ final class RemoteCursorInjector: @unchecked Sendable {
         if let readyTrace {
             emitTiming(readyTrace, logger: logger)
         }
+        unexpectedExitCb?()
     }
 
     func markMainActorDone(epoch: UInt64) {

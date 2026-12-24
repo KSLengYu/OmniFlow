@@ -611,6 +611,23 @@ public static class OmniFlowSelfTests
             try { System.IO.File.Delete(tmpWinStageLog); } catch { }
         }
 
+        // Case 5: Tagged self-warp acknowledgement clears waiting anchor cleanly
+        var warpTracker = new DeskflowService.WinCursorTransitionTracker();
+        warpTracker.EnterRemote(anchorX: 2559, anchorY: 1439, curX: 0, curY: 720, crossTimeMs: 6000, nowTicks: t2);
+        warpTracker.AcknowledgeSelfWarp(2559, 1439);
+        var postWarpMove = warpTracker.ProcessHookMouseMove(2549, 1439, 6005, t2 + freq / 200, 0, 0, 2560, 1440);
+        if (postWarpMove.dx != -10 || postWarpMove.dy != 0)
+            throw new Exception($"AcknowledgeSelfWarp must clear waiting anchor (got {postWarpMove.dx},{postWarpMove.dy})");
+
+        // Case 6: VM absolute Raw Input pointer conversion (0..65535 -> pixel delta without initial jump)
+        bool hasPrevAbs = false;
+        int prevAbsX = 0, prevAbsY = 0;
+        if (DeskflowService.TryConvertAbsoluteRawMove(32768, 32768, 0x0001, 1920, 1080, ref hasPrevAbs, ref prevAbsX, ref prevAbsY, out int adx0, out int ady0))
+            throw new Exception($"First absolute VM pointer sample must seed baseline without delta (got {adx0},{ady0})");
+        if (!DeskflowService.TryConvertAbsoluteRawMove(33110, 32161, 0x0001, 1920, 1080, ref hasPrevAbs, ref prevAbsX, ref prevAbsY, out int adx1, out int ady1) ||
+            adx1 != 10 || ady1 != -10)
+            throw new Exception($"Absolute VM pointer delta mismatch (expected 10,-10 got {adx1},{ady1})");
+
         Console.WriteLine($"[PASS] Windows OmniFlowSelfTests SAS={sas1}");
         return 0;
     }

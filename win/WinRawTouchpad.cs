@@ -29,6 +29,45 @@ public sealed partial class DeskflowService
     private double _tpPendingDx, _tpPendingDy;
     private long _tpThreeFingerEnterTicksMs = 0;
     private long _tpLastDragMoveTicksMs = 0;
+    private bool _hasPrevAbsRaw = false;
+    private IntPtr _prevAbsRawDevice = IntPtr.Zero;
+    private int _prevAbsRawPx = 0;
+    private int _prevAbsRawPy = 0;
+    private long _lastAbsRawTicks = 0;
+
+    internal static bool TryConvertAbsoluteRawMove(
+        int lLastX,
+        int lLastY,
+        ushort usFlags,
+        int screenW,
+        int screenH,
+        ref bool hasPrev,
+        ref int prevPx,
+        ref int prevPy,
+        out int dx,
+        out int dy)
+    {
+        dx = 0;
+        dy = 0;
+        if ((usFlags & MOUSE_MOVE_ABSOLUTE) == 0 || screenW < 2 || screenH < 2)
+        {
+            return false;
+        }
+        int curPx = (int)Math.Round(Math.Clamp(lLastX, 0, 65535) * (screenW - 1) / 65535.0);
+        int curPy = (int)Math.Round(Math.Clamp(lLastY, 0, 65535) * (screenH - 1) / 65535.0);
+        if (!hasPrev)
+        {
+            hasPrev = true;
+            prevPx = curPx;
+            prevPy = curPy;
+            return false;
+        }
+        dx = curPx - prevPx;
+        dy = curPy - prevPy;
+        prevPx = curPx;
+        prevPy = curPy;
+        return dx != 0 || dy != 0;
+    }
 
 
     public void EnsureTouchpadRawInputRegistered(IntPtr hwnd)
@@ -77,17 +116,49 @@ public sealed partial class DeskflowService
                 if (size >= hdrSize + (uint)Marshal.SizeOf<RAWMOUSE>())
                 {
                     var rm = Marshal.PtrToStructure<RAWMOUSE>(buf + (int)hdrSize);
-                    if ((rm.usFlags & MOUSE_MOVE_ABSOLUTE) == 0 &&
-                        rm.ulExtraInformation != (uint)OMNI_INJECTED_TAG.ToInt64() &&
-                        (rm.lLastX != 0 || rm.lLastY != 0))
+                    if (rm.ulExtraInformation != (uint)OMNI_INJECTED_TAG.ToInt64())
                     {
-                        uint msgTime = unchecked((uint)GetMessageTime());
-                        var rawStep = _cursorTracker.ProcessRawMouseInput(rm.lLastX, rm.lLastY, msgTime, Stopwatch.GetTimestamp(), hdr.hDevice);
-                        if (RemoteFocusActive &&
-                            Transport.ActiveLinksSnapshot().Count > 0 &&
-                            (rawStep.dx != 0 || rawStep.dy != 0))
+                        if ((rm.usFlags & MOUSE_MOVE_ABSOLUTE) == 0)
                         {
-                            ApplyRemoteMouseDelta(rawStep.dx, rawStep.dy);
+                            if (rm.lLastX != 0 || rm.lLastY != 0)
+                            {
+                                uint msgTime = unchecked((uint)GetMessageTime());
+                                var rawStep = _cursorTracker.ProcessRawMouseInput(rm.lLastX, rm.lLastY, msgTime, Stopwatch.GetTimestamp(), hdr.hDevice);
+                                if (RemoteFocusActive &&
+                                    _mouseHook != IntPtr.Zero &&
+                                    Transport.ActiveLinksSnapshot().Count > 0 &&
+                                    (rawStep.dx != 0 || rawStep.dy != 0))
+                                {
+                                    ApplyRemoteMouseDelta(rawStep.dx, rawStep.dy);
+                                }
+                            }
+                        }
+                        else
+                        {
+                            long nowTicks = Stopwatch.GetTimestamp();
+                            if (_prevAbsRawDevice != hdr.hDevice || (nowTicks - _lastAbsRawTicks) > (long)(Stopwatch.Frequency * 0.25))
+                            {
+                                _hasPrevAbsRaw = false;
+                                _prevAbsRawDevice = hdr.hDevice;
+                            }
+                            _lastAbsRawTicks = nowTicks;
+                            bool isVirtualDesk = (rm.usFlags & MOUSE_VIRTUAL_DESKTOP) != 0;
+                            int screenW = isVirtualDesk ? GetSystemMetrics(SM_CXVIRTUALSCREEN) : GetSystemMetrics(SM_CXSCREEN);
+                            int screenH = isVirtualDesk ? GetSystemMetrics(SM_CYVIRTUALSCREEN) : GetSystemMetrics(SM_CYSCREEN);
+                            if (TryConvertAbsoluteRawMove(rm.lLastX, rm.lLastY, rm.usFlags, screenW, screenH,
+                                    ref _hasPrevAbsRaw, ref _prevAbsRawPx, ref _prevAbsRawPy, out int dx, out int dy) &&
+                                Math.Abs(dx) <= 600 && Math.Abs(dy) <= 600)
+                            {
+                                uint msgTime = unchecked((uint)GetMessageTime());
+                                var rawStep = _cursorTracker.ProcessRawMouseInput(dx, dy, msgTime, nowTicks, hdr.hDevice);
+                                if (RemoteFocusActive &&
+                                    _mouseHook != IntPtr.Zero &&
+                                    Transport.ActiveLinksSnapshot().Count > 0 &&
+                                    (rawStep.dx != 0 || rawStep.dy != 0))
+                                {
+                                    ApplyRemoteMouseDelta(rawStep.dx, rawStep.dy);
+                                }
+                            }
                         }
                     }
                 }
@@ -379,6 +450,9 @@ public sealed partial class DeskflowService
     private const uint RIM_TYPEMOUSE = 0;
     private const uint RIM_TYPEHID = 2;
     private const ushort MOUSE_MOVE_ABSOLUTE = 0x0001;
+    private const ushort MOUSE_VIRTUAL_DESKTOP = 0x0002;
+    private const int SM_CXSCREEN = 0;
+    private const int SM_CYSCREEN = 1;
     private const uint RIDI_PREPARSEDDATA = 0x20000005;
     private const int HIDP_STATUS_SUCCESS = 0x00110000;
 

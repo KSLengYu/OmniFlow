@@ -248,6 +248,18 @@ public sealed partial class DeskflowService
             }
         }
 
+        public void AcknowledgeSelfWarp(int ptX, int ptY)
+        {
+            lock (_lock)
+            {
+                if (_isRemote && _waitingHookAnchor &&
+                    Math.Abs(ptX - _anchorX) <= 2 && Math.Abs(ptY - _anchorY) <= 2)
+                {
+                    _waitingHookAnchor = false;
+                }
+            }
+        }
+
         public void StartRewarp(int anchorX, int anchorY, uint eventTimeMs, long nowTicks)
         {
             lock (_lock)

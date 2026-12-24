@@ -211,6 +211,18 @@ private enum OmniFlowSelfTests {
         precondition(stageContent.contains("[KVM-Stage seq=#\(st.seq)") && stageContent.contains("selftestStageProbe ok=true"),
                      "KvmStageTracer failed to append POSIX log line")
         print("[PASS] Concatenated KvmFocusSwitch+MouseMoveAbs wire decode & KvmStageTracer POSIX write")
+
+        // 8. RemoteCursorInjector balanced hide/show & stray in-flight move suppression
+        let injector = RemoteCursorInjector.shared
+        defer { injector.restoreCursorVisibilityIfNeeded() }
+        let mainMid = CGDisplayBounds(CGMainDisplayID())
+        injector.hideAndParkCursor(parkPoint: CGPoint(x: mainMid.midX, y: mainMid.midY))
+        precondition(injector.isRemoteFocusActive && injector.isCursorHidden, "hideAndParkCursor must activate remote focus and hide cursor")
+        injector.injectMouseMoveAbs(monitorIdx: 0, normX: 0.5, normY: 0.5)
+        precondition(injector.isRemoteFocusActive && injector.isCursorHidden, "Stray in-flight move within 200ms must not unhide local cursor")
+        let wasHidden = injector.restoreCursorVisibilityIfNeeded()
+        precondition(wasHidden && !injector.isRemoteFocusActive && !injector.isCursorHidden, "restoreCursorVisibilityIfNeeded must restore visibility cleanly")
+        print("[PASS] RemoteCursorInjector balanced hide/show & stray move suppression")
         return 0
     }
 }

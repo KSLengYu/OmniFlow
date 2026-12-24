@@ -166,6 +166,16 @@ final class MacKvmController {
                 self?.onLog?(msg)
             }
         }
+        RemoteCursorInjector.shared.setOnUnexpectedRemoteMoveExit { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self = self else { return }
+                self.isRemoteFocusActive = false
+                if DeskflowEngine.shared.remoteFocusOnWindows {
+                    DeskflowEngine.shared.remoteFocusOnWindows = false
+                    self.onRemoteFocusChanged?(false)
+                }
+            }
+        }
         onLog?("[KVM] macOS 全局键鼠捕获已就绪 (双端互控/主控可配 · 2D接缝穿屏 · 多指触控板手势)")
     }
 
@@ -193,10 +203,11 @@ final class MacKvmController {
 
     private func hideAndParkMacCursor() {
         enableBackgroundCursorControl()
-        if parkedCursorPoint == nil {
-            parkedCursorPoint = CGEvent(source: nil)?.location ?? CGPoint(x: 20, y: 20)
-        }
-        let parkPt = parkedCursorPoint ?? CGPoint(x: 20, y: 20)
+        // Always park at the center of the Main Display so macOS 15/26 WindowServer
+        // never refuses CGDisplayHideCursor due to Dock, Menu Bar, or secondary display edges.
+        let mainBounds = CGDisplayBounds(CGMainDisplayID())
+        let parkPt = CGPoint(x: mainBounds.midX.rounded(), y: mainBounds.midY.rounded())
+        parkedCursorPoint = parkPt
         RemoteCursorInjector.shared.hideAndParkCursor(parkPoint: parkPt)
     }
 
@@ -455,20 +466,17 @@ final class MacKvmController {
 
         switch type {
         case .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
+            let dx = event.getDoubleValueField(.mouseEventDeltaX)
+            let dy = event.getDoubleValueField(.mouseEventDeltaY)
+            if let p = parkedCursorPoint {
+                RemoteCursorInjector.shared.enforceHiddenAndParked(parkPoint: p, eventLocation: event.location)
+            }
             // Suppress 3-finger raw cursor jitter while three-finger drag is active
             if isThreeFingerDragging || (activeTrackpadFingers == 3 && engine.isRuleEnabled("mac_tp_3f_drag")) {
-                if let p = parkedCursorPoint { CGWarpMouseCursorPosition(p) }
                 return nil
             }
             if Date() < suppressDeltaUntil {
-                if let p = parkedCursorPoint { CGWarpMouseCursorPosition(p) }
                 return nil
-            }
-            let dx = event.getDoubleValueField(.mouseEventDeltaX)
-            let dy = event.getDoubleValueField(.mouseEventDeltaY)
-            if let p = parkedCursorPoint,
-               abs(event.location.x - p.x) > 48.0 || abs(event.location.y - p.y) > 48.0 {
-                CGWarpMouseCursorPosition(p)
             }
             // Filter out bogus HID/warp delta spikes
             if abs(dx) > 450 || abs(dy) > 450 {
@@ -502,6 +510,9 @@ final class MacKvmController {
             return nil
 
         case .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp, .otherMouseDown, .otherMouseUp:
+            if let p = parkedCursorPoint {
+                RemoteCursorInjector.shared.enforceHiddenAndParked(parkPoint: p, eventLocation: event.location)
+            }
             let btn: UInt8
             if type == .rightMouseDown || type == .rightMouseUp { btn = 2 }
             else if type == .otherMouseDown || type == .otherMouseUp { btn = 3 }
@@ -518,6 +529,9 @@ final class MacKvmController {
             return nil
 
         case .scrollWheel:
+            if let p = parkedCursorPoint {
+                RemoteCursorInjector.shared.enforceHiddenAndParked(parkPoint: p, eventLocation: event.location)
+            }
             let isContinuous = event.getIntegerValueField(.scrollWheelEventIsContinuous)
             var dy = Int32(event.getIntegerValueField(.scrollWheelEventDeltaAxis1))
             var dx = Int32(event.getIntegerValueField(.scrollWheelEventDeltaAxis2))

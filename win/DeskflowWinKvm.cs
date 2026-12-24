@@ -78,11 +78,11 @@ public sealed partial class DeskflowService
             rawInputActive = _cursorTracker.IsRawInputActive(stageT0);
             if (rawInputActive)
             {
-                // Raw Input already supplies unbounded relative movement while the low-level hook
-                // consumes local cursor motion. Keep the physical Windows cursor at the edge;
-                // warping it here only blocks the hook callback and creates a visible jump.
-                centerX = curX;
-                centerY = curY;
+                // Park the physical Windows cursor in the off-screen bottom-right virtual desktop corner
+                // and apply a 1x1 ClipCursor lock so neither hardware nor VM pointers can visibly move
+                // on Windows while Raw Input streams relative deltas to Mac.
+                (centerX, centerY) = GetHiddenCornerParkPoint();
+                needRelocate = (centerX != curX || centerY != curY);
             }
             else
             {
@@ -116,17 +116,21 @@ public sealed partial class DeskflowService
         }
         else
         {
+            ReleaseWindowsCursorClip();
+            _hasPrevAbsRaw = false;
             _hasPrevLocalPt = false;
             _cursorTracker.ExitRemote();
         }
 
         if (remoteOnMac)
         {
-            // Rebase the Windows absolute cursor only for the fallback path. In Raw Input mode,
-            // relative deltas continue even while the native pointer remains pinned at the edge.
             if (needRelocate)
             {
-                SetCursorPos(centerX, centerY);
+                WarpLocalCursorTagged(centerX, centerY);
+            }
+            if (rawInputActive)
+            {
+                ApplyWindowsCursorClip(centerX, centerY);
             }
             double ddx = centerX - curX;
             double ddy = centerY - curY;
@@ -135,7 +139,7 @@ public sealed partial class DeskflowService
             {
                 WinKvmStageTracer.Log(
                     stageSeq, stageT0,
-                    $"cursorRelocate moved={needRelocate} rawActive={rawInputActive} from=({curX},{curY}) to=({centerX},{centerY}) dist={relDist:F1}px");
+                    $"cursorRelocate moved={needRelocate} rawActive={rawInputActive} clip={rawInputActive} from=({curX},{curY}) to=({centerX},{centerY}) dist={relDist:F1}px");
             }
         }
 
@@ -249,6 +253,58 @@ public sealed partial class DeskflowService
         return (
             GetSystemMetrics(SM_XVIRTUALSCREEN) + (GetSystemMetrics(SM_CXVIRTUALSCREEN) >> 1),
             GetSystemMetrics(SM_YVIRTUALSCREEN) + (GetSystemMetrics(SM_CYVIRTUALSCREEN) >> 1));
+    }
+
+    private (int parkX, int parkY) GetHiddenCornerParkPoint()
+    {
+        int vLeft = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        int vTop = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        int vW = Math.Max(2, GetSystemMetrics(SM_CXVIRTUALSCREEN));
+        int vH = Math.Max(2, GetSystemMetrics(SM_CYVIRTUALSCREEN));
+        return (vLeft + vW - 1, vTop + vH - 1);
+    }
+
+    private static void WarpLocalCursorTagged(int px, int py)
+    {
+        double vLeft = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        double vTop = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        double vW = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        double vH = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        if (vW < 2 || vH < 2)
+        {
+            SetCursorPos(px, py);
+            return;
+        }
+        int absX = (int)Math.Round(((px - vLeft) * 65535.0) / (vW - 1.0));
+        int absY = (int)Math.Round(((py - vTop) * 65535.0) / (vH - 1.0));
+        var input = new INPUT
+        {
+            type = INPUT_MOUSE,
+            U = new InputUnion
+            {
+                mi = new MOUSEINPUT
+                {
+                    dx = absX,
+                    dy = absY,
+                    dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                    dwExtraInfo = OMNI_INJECTED_TAG
+                }
+            }
+        };
+        SendInput(1, new[] { input }, Marshal.SizeOf<INPUT>());
+    }
+
+    private void ApplyWindowsCursorClip(int px, int py)
+    {
+        _cursorClipRect = new RECT { Left = px, Top = py, Right = px + 1, Bottom = py + 1 };
+        ClipCursor(ref _cursorClipRect);
+        _cursorClipActive = true;
+    }
+
+    private void ReleaseWindowsCursorClip()
+    {
+        _cursorClipActive = false;
+        ClipCursor(IntPtr.Zero);
     }
 
     private (double refW, double refH) GetActiveMacRefSize()
@@ -511,6 +567,11 @@ public sealed partial class DeskflowService
         public ushort wParamH;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
+
+    [DllImport("user32.dll", SetLastError = true)] private static extern bool ClipCursor(ref RECT lpRect);
+    [DllImport("user32.dll", SetLastError = true)] private static extern bool ClipCursor(IntPtr lpRect);
     [DllImport("user32.dll")] private static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
     [DllImport("user32.dll")] private static extern bool SetCursorPos(int X, int Y);
     [DllImport("user32.dll")] private static extern bool GetCursorPos(out POINT lpPoint);
@@ -545,6 +606,8 @@ public sealed partial class DeskflowService
     private const int WM_LBUTTONUP = 0x0202;
     private const int WM_RBUTTONDOWN = 0x0204;
     private const int WM_RBUTTONUP = 0x0205;
+    private const int WM_MBUTTONDOWN = 0x0207;
+    private const int WM_MBUTTONUP = 0x0208;
     private const int WM_MOUSEWHEEL = 0x020A;
     private const int WM_MOUSEHWHEEL = 0x020E;
     private const uint LLKHF_INJECTED = 0x10;
@@ -598,6 +661,9 @@ public sealed partial class DeskflowService
     private double _remoteMacNormX = 0.5;
     private double _remoteMacNormY = 0.5;
     internal readonly WinCursorTransitionTracker _cursorTracker = new();
+    private volatile bool _cursorClipActive = false;
+    private RECT _cursorClipRect;
+    private static int _processExitHooked = 0;
     private bool _hasPrevLocalPt = false;
     private int _prevLocalX = 0;
     private int _prevLocalY = 0;
@@ -624,6 +690,10 @@ public sealed partial class DeskflowService
 
     private void InstallLowLevelHooks()
     {
+        if (Interlocked.CompareExchange(ref _processExitHooked, 1, 0) == 0)
+        {
+            AppDomain.CurrentDomain.ProcessExit += (_, _) => ClipCursor(IntPtr.Zero);
+        }
         if (_hookThread != null) return;
         _mouseProc = MouseHookCallback;
         _kbdProc = KeyboardHookCallback;
@@ -675,6 +745,7 @@ public sealed partial class DeskflowService
 
     private void ShutdownLowLevelHooks()
     {
+        ReleaseWindowsCursorClip();
         IntPtr mh = Interlocked.Exchange(ref _mouseHook, IntPtr.Zero);
         if (mh != IntPtr.Zero) UnhookWindowsHookEx(mh);
         IntPtr kh = Interlocked.Exchange(ref _kbdHook, IntPtr.Zero);
@@ -692,7 +763,7 @@ public sealed partial class DeskflowService
         {
             var info = Marshal.PtrToStructure<MSLLHOOKSTRUCT>(lParam);
             int msg = wParam.ToInt32();
-            bool isInjected = (info.flags & LLMHF_INJECTED) != 0;
+            bool isSelfInjected = info.dwExtraInfo == OMNI_INJECTED_TAG;
 
             // Track external Explorer/Desktop file drags for BOTH hardware mouse AND Mac-injected mouse/trackpad.
             if (!RemoteFocusActive || !KvmEnabled)
@@ -742,8 +813,8 @@ public sealed partial class DeskflowService
                         }
                     }
 
-                    // Strict safety rule: never switch focus on injected events, while dragging, or right after drop.
-                    if (!isInjected &&
+                    // Strict safety rule: never switch focus on OmniFlow's own injected events, while dragging, or right after drop.
+                    if (!isSelfInjected &&
                         KvmEnabled &&
                         !_leftButtonDown &&
                         !_externalDragActive &&
@@ -792,7 +863,7 @@ public sealed partial class DeskflowService
                         }
                     }
 
-                    if (!isInjected)
+                    if (!isSelfInjected)
                     {
                         _prevLocalX = info.pt.x;
                         _prevLocalY = info.pt.y;
@@ -801,69 +872,85 @@ public sealed partial class DeskflowService
                     }
                 }
             }
-            else if (!isInjected)
+            else if (isSelfInjected)
             {
-                    if (Transport.ActiveLinksSnapshot().Count == 0)
+                if (msg == WM_MOUSEMOVE)
+                {
+                    _cursorTracker.AcknowledgeSelfWarp(info.pt.x, info.pt.y);
+                }
+            }
+            else
+            {
+                if (Transport.ActiveLinksSnapshot().Count == 0)
+                {
+                    _dispatcher.BeginInvoke(() => SetRemoteFocus(false, broadcastToPeer: false));
+                }
+                else
+                {
+                    switch (msg)
                     {
-                        _dispatcher.BeginInvoke(() => SetRemoteFocus(false, broadcastToPeer: false));
-                    }
-                    else
-                    {
-                        switch (msg)
-                        {
-                            case WM_MOUSEMOVE:
-                                if (_tpThreeFingerDragging || (_tpFingerCount == 3 && IsHotkeyRuleEnabled("win_tp_3f_drag"))) return (IntPtr)1;
-                                var lm = FindMonitorForPoint(_cursorTracker.AnchorX, _cursorTracker.AnchorY);
-                                int mL = lm?.BoundsX ?? int.MinValue;
-                                int mT = lm?.BoundsY ?? int.MinValue;
-                                int mR = lm != null ? lm.BoundsX + lm.WidthPx : int.MaxValue;
-                                int mB = lm != null ? lm.BoundsY + lm.HeightPx : int.MaxValue;
-                                var step = _cursorTracker.ProcessHookMouseMove(info.pt.x, info.pt.y, info.time, Stopwatch.GetTimestamp(), mL, mT, mR, mB);
-                                if (step.needsRewarp)
-                                {
-                                    var (centerAx, centerAy) = GetPrimaryCursorCenter();
-                                    _cursorTracker.StartRewarp(centerAx, centerAy, info.time, Stopwatch.GetTimestamp());
-                                    SetCursorPos(centerAx, centerAy);
-                                    return (IntPtr)1;
-                                }
-                                if (step.dx != 0 || step.dy != 0)
-                                {
-                                    ApplyRemoteMouseDelta(step.dx, step.dy);
-                                }
+                        case WM_MOUSEMOVE:
+                            if (_cursorClipActive &&
+                                (info.pt.x != _cursorTracker.AnchorX || info.pt.y != _cursorTracker.AnchorY))
+                            {
+                                ClipCursor(ref _cursorClipRect);
+                            }
+                            if (_tpThreeFingerDragging || (_tpFingerCount == 3 && IsHotkeyRuleEnabled("win_tp_3f_drag"))) return (IntPtr)1;
+                            var lm = FindMonitorForPoint(_cursorTracker.AnchorX, _cursorTracker.AnchorY);
+                            int mL = lm?.BoundsX ?? int.MinValue;
+                            int mT = lm?.BoundsY ?? int.MinValue;
+                            int mR = lm != null ? lm.BoundsX + lm.WidthPx : int.MaxValue;
+                            int mB = lm != null ? lm.BoundsY + lm.HeightPx : int.MaxValue;
+                            var step = _cursorTracker.ProcessHookMouseMove(info.pt.x, info.pt.y, info.time, Stopwatch.GetTimestamp(), mL, mT, mR, mB);
+                            if (step.needsRewarp)
+                            {
+                                var (centerAx, centerAy) = GetPrimaryCursorCenter();
+                                _cursorTracker.StartRewarp(centerAx, centerAy, info.time, Stopwatch.GetTimestamp());
+                                WarpLocalCursorTagged(centerAx, centerAy);
                                 return (IntPtr)1;
-                            case WM_LBUTTONDOWN:
-                            case WM_LBUTTONUP:
-                                _remoteLeftDown = (msg == WM_LBUTTONDOWN);
-                                Transport.SendControlFrame(DeskflowMsgType.MouseButton, new byte[] { 1, (byte)(msg == WM_LBUTTONDOWN ? 1 : 0) });
+                            }
+                            if (step.dx != 0 || step.dy != 0)
+                            {
+                                ApplyRemoteMouseDelta(step.dx, step.dy);
+                            }
+                            return (IntPtr)1;
+                        case WM_LBUTTONDOWN:
+                        case WM_LBUTTONUP:
+                            _remoteLeftDown = (msg == WM_LBUTTONDOWN);
+                            Transport.SendControlFrame(DeskflowMsgType.MouseButton, new byte[] { 1, (byte)(msg == WM_LBUTTONDOWN ? 1 : 0) });
+                            return (IntPtr)1;
+                        case WM_RBUTTONDOWN:
+                        case WM_RBUTTONUP:
+                            _remoteRightDown = (msg == WM_RBUTTONDOWN);
+                            Transport.SendControlFrame(DeskflowMsgType.MouseButton, new byte[] { 2, (byte)(msg == WM_RBUTTONDOWN ? 1 : 0) });
+                            return (IntPtr)1;
+                        case WM_MBUTTONDOWN:
+                        case WM_MBUTTONUP:
+                            Transport.SendControlFrame(DeskflowMsgType.MouseButton, new byte[] { 3, (byte)(msg == WM_MBUTTONDOWN ? 1 : 0) });
+                            return (IntPtr)1;
+                        case WM_MOUSEWHEEL:
+                            {
+                                int delta = (short)((info.mouseData >> 16) & 0xFFFF);
+                                byte[] sb = new byte[8];
+                                int dyW = delta / 12;
+                                sb[0] = (byte)((dyW >> 24) & 0xFF); sb[1] = (byte)((dyW >> 16) & 0xFF);
+                                sb[2] = (byte)((dyW >> 8) & 0xFF); sb[3] = (byte)(dyW & 0xFF);
+                                Transport.SendControlFrame(DeskflowMsgType.MouseScroll, sb);
                                 return (IntPtr)1;
-                            case WM_RBUTTONDOWN:
-                            case WM_RBUTTONUP:
-                                _remoteRightDown = (msg == WM_RBUTTONDOWN);
-                                Transport.SendControlFrame(DeskflowMsgType.MouseButton, new byte[] { 2, (byte)(msg == WM_RBUTTONDOWN ? 1 : 0) });
+                            }
+                        case WM_MOUSEHWHEEL:
+                            {
+                                int delta = (short)((info.mouseData >> 16) & 0xFFFF);
+                                byte[] sb = new byte[8];
+                                int dxW = delta / 12;
+                                sb[4] = (byte)((dxW >> 24) & 0xFF); sb[5] = (byte)((dxW >> 16) & 0xFF);
+                                sb[6] = (byte)((dxW >> 8) & 0xFF); sb[7] = (byte)(dxW & 0xFF);
+                                Transport.SendControlFrame(DeskflowMsgType.MouseScroll, sb);
                                 return (IntPtr)1;
-                            case WM_MOUSEWHEEL:
-                                {
-                                    int delta = (short)((info.mouseData >> 16) & 0xFFFF);
-                                    byte[] sb = new byte[8];
-                                    int dyW = delta / 12;
-                                    sb[0] = (byte)((dyW >> 24) & 0xFF); sb[1] = (byte)((dyW >> 16) & 0xFF);
-                                    sb[2] = (byte)((dyW >> 8) & 0xFF); sb[3] = (byte)(dyW & 0xFF);
-                                    Transport.SendControlFrame(DeskflowMsgType.MouseScroll, sb);
-                                    return (IntPtr)1;
-                                }
-                            case WM_MOUSEHWHEEL:
-                                {
-                                    int delta = (short)((info.mouseData >> 16) & 0xFFFF);
-                                    byte[] sb = new byte[8];
-                                    int dxW = delta / 12;
-                                    sb[4] = (byte)((dxW >> 24) & 0xFF); sb[5] = (byte)((dxW >> 16) & 0xFF);
-                                    sb[6] = (byte)((dxW >> 8) & 0xFF); sb[7] = (byte)(dxW & 0xFF);
-                                    Transport.SendControlFrame(DeskflowMsgType.MouseScroll, sb);
-                                    return (IntPtr)1;
-                                }
-                        }
+                            }
                     }
                 }
+            }
         }
         return CallNextHookEx(_mouseHook, nCode, wParam, lParam);
     }
@@ -908,7 +995,7 @@ public sealed partial class DeskflowService
         if (nCode >= 0 && KvmEnabled && !_kvmShuttingDown)
         {
             var info = Marshal.PtrToStructure<KBDLLHOOKSTRUCT>(lParam);
-            if ((info.flags & LLKHF_INJECTED) == 0)
+            if (info.dwExtraInfo != OMNI_INJECTED_TAG)
             {
                 int msg = wParam.ToInt32();
                 bool isDown = (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN);

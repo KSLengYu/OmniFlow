@@ -628,6 +628,24 @@ public static class OmniFlowSelfTests
             adx1 != 10 || ady1 != -10)
             throw new Exception($"Absolute VM pointer delta mismatch (expected 10,-10 got {adx1},{ady1})");
 
+        // Case 7: PKCS#12 load with UserKeySet -> MachineKeySet -> Default fallback preserves private key
+        string tmpPfx = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"of_cert_{Guid.NewGuid():N}.pfx");
+        try
+        {
+            using var rsa = RSA.Create(2048);
+            var certReq = new System.Security.Cryptography.X509Certificates.CertificateRequest(
+                "CN=OmniFlow-SelfTest", rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+            using var created = certReq.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(7));
+            File.WriteAllBytes(tmpPfx, created.Export(System.Security.Cryptography.X509Certificates.X509ContentType.Pfx, "omniflow"));
+            using var loaded = DeskflowTransport.LoadPkcs12WithKeySetFallback(tmpPfx, "omniflow", out string keySetUsed);
+            if (!loaded.HasPrivateKey || string.IsNullOrEmpty(keySetUsed))
+                throw new Exception("Loaded PFX must include private key and report keySetUsed");
+        }
+        finally
+        {
+            try { File.Delete(tmpPfx); } catch { }
+        }
+
         Console.WriteLine($"[PASS] Windows OmniFlowSelfTests SAS={sas1}");
         return 0;
     }

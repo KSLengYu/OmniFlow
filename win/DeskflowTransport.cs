@@ -75,7 +75,9 @@ public sealed partial class DeskflowTransport : IDisposable
     private TcpListener? _rawListener;
     private TcpListener? _tlsListener;
     private UdpClient? _udpClient;
-    private X509Certificate2? _lanCert;
+    private volatile X509Certificate2? _lanCert;
+    private readonly object _certLock = new();
+    private long _lastCertRetryMs = 0;
 
     public string LocalFingerprint { get; private set; } = "SHA256:LOCAL";
     public string PeerFingerprint { get; private set; } = "";
@@ -429,29 +431,76 @@ public sealed partial class DeskflowTransport : IDisposable
             _ = l.SendJsonAsync(type, obj);
     }
 
+    internal static X509Certificate2 LoadPkcs12WithKeySetFallback(string pfxPath, string password, out string keySetUsed)
+    {
+        var candidates = new (string Label, X509KeyStorageFlags Flags)[]
+        {
+            ("UserKeySet", X509KeyStorageFlags.UserKeySet | X509KeyStorageFlags.Exportable),
+            ("MachineKeySet", X509KeyStorageFlags.MachineKeySet | X509KeyStorageFlags.Exportable),
+            ("Default", X509KeyStorageFlags.Exportable)
+        };
+
+        Exception? lastEx = null;
+        foreach (var (label, flags) in candidates)
+        {
+            try
+            {
+                var cert = X509CertificateLoader.LoadPkcs12FromFile(pfxPath, password, flags);
+                if (cert.HasPrivateKey)
+                {
+                    keySetUsed = label;
+                    return cert;
+                }
+                cert.Dispose();
+                lastEx = new CryptographicException($"Loaded PFX with {label} without private key.");
+            }
+            catch (Exception ex)
+            {
+                lastEx = ex;
+            }
+        }
+        throw lastEx ?? new CryptographicException("Failed to load PKCS#12 certificate with any key storage flag.");
+    }
+
+    private X509Certificate2? GetOrRetryLanCert()
+    {
+        var cert = _lanCert;
+        if (cert != null) return cert;
+        long now = Environment.TickCount64;
+        if (now - Interlocked.Read(ref _lastCertRetryMs) < 3000) return null;
+        Interlocked.Exchange(ref _lastCertRetryMs, now);
+        EnsureLanCertificate();
+        return _lanCert;
+    }
+
     private void EnsureLanCertificate()
     {
-        try
+        lock (_certLock)
         {
-            string dir = OmniFlowPaths.AppDataDirectory;
-            string pfxPath = Path.Combine(dir, "omniflow_lan.pfx");
-
-            if (!File.Exists(pfxPath))
+            if (_lanCert != null) return;
+            try
             {
-                using RSA rsa = RSA.Create(2048);
-                var req = new CertificateRequest("CN=OmniFlow-Core", rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
-                using X509Certificate2 cert = req.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddYears(10));
-                File.WriteAllBytes(pfxPath, cert.Export(X509ContentType.Pfx, "omniflow"));
-            }
+                string dir = OmniFlowPaths.AppDataDirectory;
+                string pfxPath = Path.Combine(dir, "omniflow_lan.pfx");
 
-            _lanCert = X509CertificateLoader.LoadPkcs12FromFile(pfxPath, "omniflow", X509KeyStorageFlags.Exportable);
-            byte[] hash = SHA256.HashData(_lanCert.RawData);
-            LocalFingerprint = "SHA256:" + string.Join(":", hash.Select(b => b.ToString("X2")));
-            LogMessage?.Invoke($"[TLS] 本机证书已就绪 ({LocalFingerprint[..Math.Min(32, LocalFingerprint.Length)]}...)");
-        }
-        catch (Exception ex)
-        {
-            LogMessage?.Invoke($"[TLS Warn] 证书初始化异常: {ex.Message}");
+                if (!File.Exists(pfxPath))
+                {
+                    using RSA rsa = RSA.Create(2048);
+                    var req = new CertificateRequest("CN=OmniFlow-Core", rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+                    using X509Certificate2 created = req.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddYears(10));
+                    File.WriteAllBytes(pfxPath, created.Export(X509ContentType.Pfx, "omniflow"));
+                }
+
+                var loaded = LoadPkcs12WithKeySetFallback(pfxPath, "omniflow", out string keySetUsed);
+                byte[] hash = SHA256.HashData(loaded.RawData);
+                LocalFingerprint = "SHA256:" + string.Join(":", hash.Select(b => b.ToString("X2")));
+                _lanCert = loaded;
+                LogMessage?.Invoke($"[TLS] 本机证书已就绪 ({keySetUsed}, {LocalFingerprint[..Math.Min(32, LocalFingerprint.Length)]}...)");
+            }
+            catch (Exception ex)
+            {
+                LogMessage?.Invoke($"[TLS Warn] 证书初始化异常: {ex.Message}");
+            }
         }
     }
 
@@ -528,7 +577,8 @@ public sealed partial class DeskflowTransport : IDisposable
             Stream stream = client.GetStream();
             if (isTls)
             {
-                if (_lanCert == null)
+                var lanCert = GetOrRetryLanCert();
+                if (lanCert == null)
                 {
                     LogMessage?.Invoke($"[SECURITY] 本机 TLS 证书未就绪，拒绝入站 LAN 连接 ({remoteIp})，严禁降级为明文");
                     try { client.Dispose(); } catch { }
@@ -539,7 +589,7 @@ public sealed partial class DeskflowTransport : IDisposable
                 await ssl.AuthenticateAsServerAsync(
                     new SslServerAuthenticationOptions
                     {
-                        ServerCertificate = _lanCert,
+                        ServerCertificate = lanCert,
                         ClientCertificateRequired = true,
                         EnabledSslProtocols = SslProtocols.Tls13 | SslProtocols.Tls12,
                         CertificateRevocationCheckMode = X509RevocationMode.NoCheck
@@ -628,7 +678,8 @@ public sealed partial class DeskflowTransport : IDisposable
                 Stream stream = client.GetStream();
                 if (!isUsb)
                 {
-                    if (_lanCert == null)
+                    var lanCert = GetOrRetryLanCert();
+                    if (lanCert == null)
                     {
                         LogMessage?.Invoke($"[SECURITY] 本机 TLS 证书未就绪，中止出站 LAN 连接 ({peerIp})，严禁降级为明文");
                         try { client.Dispose(); } catch { }
@@ -640,7 +691,7 @@ public sealed partial class DeskflowTransport : IDisposable
                         new SslClientAuthenticationOptions
                         {
                             TargetHost = "MacBridge-Deskflow",
-                            ClientCertificates = new X509CertificateCollection { _lanCert },
+                            ClientCertificates = new X509CertificateCollection { lanCert },
                             EnabledSslProtocols = SslProtocols.Tls13 | SslProtocols.Tls12,
                             CertificateRevocationCheckMode = X509RevocationMode.NoCheck
                         }, connectCts.Token);

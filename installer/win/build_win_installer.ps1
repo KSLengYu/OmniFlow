@@ -1,3 +1,6 @@
+# Copyright (c) 2026 KSLengYu
+# SPDX-License-Identifier: GPL-3.0-only
+
 param(
     [ValidateSet("x64", "arm64")]
     [string]$Arch = "x64",
